@@ -1,0 +1,19 @@
+name: LidarMagScanner
+options:
+  bundleIdPrefix: com.myscan
+targets:
+  LidarMagScanner:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources: [LidarMagScanner]
+    info:
+      path: LidarMagScanner/Info.plist
+      properties:
+        NSCameraUsageDescription: "Для трекинга ARKit и LiDAR"
+        UILaunchScreen: {}
+    settings:
+      base:
+        CODE_SIGN_IDENTITY: ""
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGNING_ALLOWED: NO
