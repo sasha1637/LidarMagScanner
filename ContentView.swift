@@ -27,7 +27,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
     @Published var startEstX: Double = 0
     @Published var startEstY: Double = 0
     @Published var mapRotationDeg: Double = 0
-    @Published var siteName: String = "csulbp3f2"
+    @Published var siteName: String = "my"
     
     // Карта и живой трек для отрисовки
     @Published var floorplanImage: UIImage?
