@@ -1,0 +1,28 @@
+name: Build Unsigned IPA
+on: [push]
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode Project
+        run: xcodegen generate
+      - name: Build App
+        run: |
+          xcodebuild -project LidarMagScanner.xcodeproj \
+            -scheme LidarMagScanner \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/LidarMagScanner.app Payload/
+          zip -r LidarMagScanner.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LidarMagScanner-IPA
+          path: LidarMagScanner.ipa
