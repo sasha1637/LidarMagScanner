@@ -11,6 +11,7 @@ targets:
       path: Info.plist
       properties:
         NSCameraUsageDescription: "Для трекинга ARKit и LiDAR"
+        NSLocationWhenInUseUsageDescription: "Для получения курса магнитометра"
         UILaunchScreen: {}
     settings:
       base:
