@@ -6,9 +6,9 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "16.0"
-    sources: [LidarMagScanner]
+    sources: ["."]
     info:
-      path: LidarMagScanner/Info.plist
+      path: Info.plist
       properties:
         NSCameraUsageDescription: "Для трекинга ARKit и LiDAR"
         UILaunchScreen: {}
