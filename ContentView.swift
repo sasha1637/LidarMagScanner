@@ -1,29 +1,37 @@
 import SwiftUI
 import ARKit
+import RealityKit
 import CoreMotion
 import CoreLocation
+import PhotosUI
 import Combine
 
 class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocationManagerDelegate {
-    private let arSession = ARSession()
+    let arSession = ARSession()
     private let motionManager = CMMotionManager()
     private let locationManager = CLLocationManager()
     private let motionQueue = OperationQueue()
     
-    // Коэффициент перевода метров в дюймы (1 м = 39.37007874 дюйма)
+    // Коэффициент перевода метров в дюймы (1 м = 39.37007874 дюйма = 39.37007874 пикселя)
     private let metersToInches = 39.37007874
     
     @Published var isRecording = false
+    @Published var showLidarMesh = true
     @Published var pointsCount = 0
     @Published var currentPos = "estX: 0 | estY: 0"
     @Published var trackingStatus = "Ожидание запуска..."
     @Published var isTrackingGood = false
     @Published var fileURL: URL?
     
-    // Стартовые координаты на вашей карте в дюймах (1 дюйм = 1 пиксель)
-    @Published var startEstX: String = "0"
-    @Published var startEstY: String = "0"
+    // Стартовые координаты на карте в пикселях/дюймах и поворот маршрута
+    @Published var startEstX: Double = 0
+    @Published var startEstY: Double = 0
+    @Published var mapRotationDeg: Double = 0
     @Published var siteName: String = "csulbp3f2"
+    
+    // Карта и живой трек для отрисовки
+    @Published var floorplanImage: UIImage?
+    @Published var pathPoints: [CGPoint] = []
     
     private var logLines: [String] = []
     private var latestPose: (x: Double, y: Double, z: Double) = (0, 0, 0)
@@ -41,6 +49,15 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
     override init() {
         super.init()
         locationManager.delegate = self
+        arSession.delegate = self
+    }
+
+    func startPreview() {
+        let config = ARWorldTrackingConfiguration()
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            config.sceneReconstruction = .mesh
+        }
+        arSession.run(config, options: [.resetTracking, .removeExistingAnchors])
     }
 
     func start() {
@@ -48,26 +65,26 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         locationManager.startUpdatingHeading()
         
         let deviceModel = getDeviceIdentifier()
-        let header = "Timestamp,accelX(g),accelY(g),accelZ(g),accelUserX(g),accelUserY(g),accelUserZ(g),gyroX(rad/s),gyroY(rad/s),gyroZ(rad/s),Roll(rads),Pitch(rads),Yaw(rads),TrueMagHeadingº,MagHeadingº,calMagX(µT),calMagY(µT),calMagZ(µT),rawMagX(µT),rawMagY(µT),rawMagZ(µT),qX,qY,qZ,qW,estX,estY,Pressure(kPa), relative Alt(m),(Device: \(deviceModel)) (Site: \(siteName))"
+        let header = "Timestamp,accelX(g),accelY(g),accelZ(g),accelUserX(g),accelUserY(g),accelUserZ(g),gyroX(rad/s),gyroY(rad/s),gyroZ(rad/s),Roll(rads),Pitch(rads),Yaw(rads),TrueMagHeadingº,MagHeadingº,calMagX(µT),calMagY(µT),calMagZ(µT),rawMagX(µT),rawMagY(µT),rawMagZ(µT),qX,qY,qZ,qW,estX,estY,Pressure(kPa), relative Alt(m),(AstraNavKit v1.0.35) (com.astranav.AstraNavSurvey v1.1.35) (Device: \(deviceModel)) (Site: \(siteName))"
         
         logLines = [header]
         pointsCount = 0
         fileURL = nil
         
-        let offsetX = Double(startEstX) ?? 0.0
-        let offsetY = Double(startEstY) ?? 0.0
+        let offsetX = startEstX
+        let offsetY = startEstY
+        let angleRad = mapRotationDeg * .pi / 180.0
+        let cosA = cos(angleRad)
+        let sinA = sin(angleRad)
         
-        // 1. Запуск ARKit + LiDAR
-        let config = ARWorldTrackingConfiguration()
-        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
-            config.sceneReconstruction = .mesh
-        }
-        arSession.delegate = self
-        arSession.run(config, options: [.resetTracking, .removeExistingAnchors])
+        pathPoints = [CGPoint(x: offsetX, y: offsetY)]
+        
+        // Перезапуск ARKit + LiDAR с нуля в точке старта
+        startPreview()
         
         motionQueue.maxConcurrentOperationCount = 1
         
-        // 2. Запуск сырого некалиброванного магнитометра (50 Гц)
+        // Запуск сырого некалиброванного магнитометра (50 Гц)
         if motionManager.isMagnetometerAvailable {
             motionManager.magnetometerUpdateInterval = 0.02
             motionManager.startMagnetometerUpdates(to: motionQueue) { [weak self] data, _ in
@@ -78,7 +95,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             }
         }
         
-        // 3. Основной цикл записи строго 50 Гц (0.02 с)
+        // Основной цикл записи строго 50 Гц (0.02 с)
         if motionManager.isDeviceMotionAvailable {
             motionManager.deviceMotionUpdateInterval = 0.02
             motionManager.startDeviceMotionUpdates(using: .xArbitraryCorrectedZVertical, to: motionQueue) { [weak self] motion, _ in
@@ -92,7 +109,20 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 let hdg = self.headings
                 self.lock.unlock()
                 
-                // Полное ускорение (userAcceleration + gravity) и пользовательское ускорение
+                // Смещение в дюймах от старта (в ARKit -Z это движение вперёд, +X — вправо)
+                let dx = pos.x * self.metersToInches
+                let dy = pos.z * self.metersToInches
+                
+                // Поворот вектора движения под ориентацию карты
+                let rotX = dx * cosA - dy * sinA
+                let rotY = dx * sinA + dy * cosA
+                
+                let estXDouble = offsetX + rotX
+                let estYDouble = offsetY + rotY
+                let estX = Int(round(estXDouble))
+                let estY = Int(round(estYDouble))
+                
+                // Полное и пользовательское ускорение
                 let accX = m.userAcceleration.x + m.gravity.x
                 let accY = m.userAcceleration.y + m.gravity.y
                 let accZ = m.userAcceleration.z + m.gravity.z
@@ -101,27 +131,20 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 let uAccY = m.userAcceleration.y
                 let uAccZ = m.userAcceleration.z
                 
-                // Гироскоп
+                // Гироскоп, углы Эйлера, магнитометр и кватернионы
                 let gx = m.rotationRate.x
                 let gy = m.rotationRate.y
                 let gz = m.rotationRate.z
                 
-                // Углы Эйлера
                 let roll = m.attitude.roll
                 let pitch = m.attitude.pitch
                 let yaw = m.attitude.yaw
                 
-                // Калиброванный магнитометр
                 let cMagX = m.magneticField.field.x
                 let cMagY = m.magneticField.field.y
                 let cMagZ = m.magneticField.field.z
                 
-                // Кватернионы (в порядке qX, qY, qZ, qW)
                 let q = m.attitude.quaternion
-                
-                // Перевод метров ARKit (X, Z) в дюймы/пиксели + стартовое смещение
-                let estX = Int(round(offsetX + pos.x * self.metersToInches))
-                let estY = Int(round(offsetY + pos.z * self.metersToInches))
                 
                 let line = String(format: "%@,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.4f,%.4f,%.4f,%.4f,%.4f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%d,%d,0.0000,0.0000,",
                                   ts,
@@ -138,10 +161,12 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 self.logLines.append(line)
                 let count = self.logLines.count - 1
                 
+                // Обновляем интерфейс и рисуем линию 10 раз в секунду
                 if count % 5 == 0 {
                     DispatchQueue.main.async {
                         self.pointsCount = count
                         self.currentPos = "estX: \(estX) | estY: \(estY)"
+                        self.pathPoints.append(CGPoint(x: estXDouble, y: estYDouble))
                     }
                 }
             }
@@ -151,7 +176,6 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
 
     func stop() {
         isRecording = false
-        arSession.pause()
         motionManager.stopDeviceMotionUpdates()
         motionManager.stopMagnetometerUpdates()
         locationManager.stopUpdatingHeading()
@@ -210,29 +234,3 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
     private func saveToFile() {
         let csvString = logLines.joined(separator: "\n")
         let fileName = "AstraSurvey_LiDAR_\(Int(Date().timeIntervalSince1970)).csv"
-        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent(fileName)
-        do {
-            try csvString.write(to: url, atomically: true, encoding: .utf8)
-            DispatchQueue.main.async {
-                self.fileURL = url
-            }
-        } catch {
-            print("Ошибка сохранения: \(error)")
-        }
-    }
-}
-
-struct ContentView: View {
-    @StateObject private var recorder = LidarMagRecorder()
-
-    var body: some View {
-        VStack(spacing: 16) {
-            Text("LiDAR Survey (50 Гц)")
-                .font(.title2).bold()
-            
-            Text(recorder.trackingStatus)
-                .font(.subheadline).bold()
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(recorder.isTrackingGood ? Color.green.opacity(0.2) : Color.orange.opacity(0.2))
-                .foregroundColor(recorder.isTrackingGood ? .green : .orange)
