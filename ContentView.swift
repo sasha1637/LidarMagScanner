@@ -233,7 +233,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
 
     private func saveToFile() {
         let csvString = logLines.joined(separator: "\n")
-        let fileName = "AstraSurvey_LiDAR_\(Int(Date().timeIntervalSince1970)).csv"
+        let fileName = "ALB_\(Int(Date().timeIntervalSince1970)).csv"
         let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(fileName)
         do {
