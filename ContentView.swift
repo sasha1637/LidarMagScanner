@@ -235,14 +235,14 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         let csvString = logLines.joined(separator: "\n")
         let fileName = "AstraSurvey_LiDAR_\(Int(Date().timeIntervalSince1970)).csv"
         let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-.appendingPathComponent(fileName)
-do {
+            .appendingPathComponent(fileName)
+        do {
 try csvString.write(to: url, atomically: true, encoding: .utf8)
 DispatchQueue.main.async {
 self.fileURL = url
 }
 } catch {
-print("Ошибка сохранения: (error)")
+print("Ошибка сохранения: (error.localizedDescription)")
 }
 }
 }
@@ -275,7 +275,6 @@ case setDirection = 1
 struct FloorplanCanvasView: View {
 @ObservedObject var recorder: LidarMagRecorder
 @Binding var tapMode: MapTapMode
-// Состояния зума и сдвига карты
 @State private var zoomScale: CGFloat = 1.0
 @State private var lastZoomScale: CGFloat = 1.0
 @State private var panOffset: CGSize = .zero
@@ -291,7 +290,6 @@ let dispH = imgH * baseScale
 let baseOffsetX = (geo.size.width - dispW) / 2.0
 let baseOffsetY = (geo.size.height - dispH) / 2.0
 ZStack(alignment: .topTrailing) {
-// Зумируемый и сдвигаемый слой с картой и треком
 ZStack(alignment: .topLeading) {
 Image(uiImage: img)
 .resizable()
@@ -299,7 +297,6 @@ Image(uiImage: img)
 .position(x: geo.size.width / 2, y: geo.size.height / 2)
 .onTapGesture { location in
 guard !recorder.isRecording else { return }
-// Пересчёт экранного клика в пиксели исходного изображения
 let px = (location.x - baseOffsetX) / baseScale
 let py = (location.y - baseOffsetY) / baseScale
 guard px >= 0, px <= imgW, py >= 0, py <= imgH else { return }
@@ -318,7 +315,6 @@ if deg >= 360.0 { deg -= 360.0 }
 recorder.mapRotationDeg = round(deg)
 }
 }
-// Линия пройденного пути
 if recorder.pathPoints.count > 1 {
 Path { path in
 for (i, pt) in recorder.pathPoints.enumerated() {
@@ -333,7 +329,6 @@ path.addLine(to: screenPt)
 }
 .stroke(Color.red, style: StrokeStyle(lineWidth: 3 / zoomScale, lineCap: .round, lineJoin: .round))
 }
-// Точка старта + синяя стрелка направления движения вперёд
 let startScreen = CGPoint(x: baseOffsetX + recorder.startEstX * baseScale,
 y: baseOffsetY + recorder.startEstY * baseScale)
 let forwardRad = (recorder.mapRotationDeg - 90.0) * .pi / 180.0
@@ -349,7 +344,6 @@ Circle()
 .fill(Color.green)
 .frame(width: 12 / zoomScale, height: 12 / zoomScale)
 .position(startScreen)
-// Текущая позиция (красная точка)
 if let last = recorder.pathPoints.last {
 Circle()
 .fill(Color.red)
@@ -380,7 +374,6 @@ lastPanOffset = panOffset
 }
 )
 )
-// Кнопка сброса зума (1x)
 if zoomScale > 1.01 || panOffset != .zero {
 Button(action: {
 withAnimation(.easeOut(duration: 0.2)) {
@@ -390,7 +383,8 @@ panOffset = .zero
 lastPanOffset = .zero
 }
 }) {
-Text("Сброс зума ((String(format: "%.1fx", zoomScale)))")
+let zoomText = String(format: "%.1fx", Double(zoomScale))
+Text("Сброс зума ((zoomText))")
 .font(.caption2).bold()
 .padding(.horizontal, 8).padding(.vertical, 4)
 .background(Color.black.opacity(0.65))
@@ -425,7 +419,6 @@ struct ContentView: View {
 var body: some View {
 ScrollView {
 VStack(spacing: 10) {
-// 1. Окно камеры + 3D-сетка LiDAR
 ZStack(alignment: .topTrailing) {
 ARCameraPreviewView(session: recorder.arSession, showMesh: recorder.showLidarMesh)
 .frame(height: 140)
@@ -450,7 +443,6 @@ Text(recorder.trackingStatus)
 .background(recorder.isTrackingGood ? Color.green.opacity(0.2) : Color.orange.opacity(0.2))
 .foregroundColor(recorder.isTrackingGood ? .green : .orange)
 .cornerRadius(8)
-// Переключатель режима касания по карте (Старт / Направление)
 if recorder.floorplanImage != nil && !recorder.isRecording {
 Picker("Режим клика", selection: $tapMode) {
 Text("1. Ткнуть СТАРТ").tag(MapTapMode.setStart)
@@ -458,7 +450,6 @@ Text("2. Ткнуть НАПРАВЛЕНИЕ").tag(MapTapMode.setDirection)
 }
 .pickerStyle(.segmented)
 }
-// 2. Зумируемый план магазина + живая отрисовка маршрута
 FloorplanCanvasView(recorder: recorder, tapMode: $tapMode)
 .frame(height: 250)
 .background(Color.black.opacity(0.03))
@@ -467,7 +458,6 @@ FloorplanCanvasView(recorder: recorder, tapMode: $tapMode)
 RoundedRectangle(cornerRadius: 12)
 .stroke(Color.gray.opacity(0.3), lineWidth: 1)
 )
-// Кнопка загрузки плана и ползунок точной подстройки угла
 HStack {
 PhotosPicker(selection: $selectedItem, matching: .images) {
 Label("Загрузить план", systemImage: "photo")
@@ -495,7 +485,6 @@ Slider(value: $recorder.mapRotationDeg, in: 0...359, step: 1)
 .frame(width: 125)
 .disabled(recorder.isRecording)
 }
-// Координаты старта и название точки
 HStack(spacing: 8) {
 VStack(alignment: .leading) {
 Text("Start X (px)").font(.caption2).foregroundColor(.secondary)
