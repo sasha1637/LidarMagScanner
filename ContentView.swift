@@ -33,14 +33,28 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
     @Published var appendMode = false
     @Published var planesCount = 0
     private var frameCounter = 0
-    var hasSiteMap: Bool { FileManager.default.fileExists(atPath: siteFile("worldmap").path) }
+    @Published private(set) var hasSiteMap = false
+    @Published private(set) var savingMap = false
+
+    private func refreshSiteMap() {
+        hasSiteMap = ["worldmap","plan.png"].allSatisfy {
+            FileManager.default.fileExists(atPath: siteFile($0).path)
+        }
+    }
     private var cameraHeights: [Double] = []
     
     // Стартовые координаты на карте в пикселях/дюймах и поворот маршрута
     @Published var startEstX: Double = 0
     @Published var startEstY: Double = 0
     @Published var mapRotationDeg: Double = 0
-    @Published var siteName: String = "my"
+    @Published var siteName: String = "my" {
+        didSet {
+            if oldValue != siteName {
+                appendMode = false
+                refreshSiteMap()
+            }
+        }
+    }
     
     // Карта и живой трек для отрисовки
     @Published var floorplanImage: UIImage?
@@ -61,6 +75,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
 
     override init() {
         super.init()
+        refreshSiteMap()
         locationManager.delegate = self
         arSession.delegate = self
     }
@@ -76,8 +91,14 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             }
             config.planeDetection = [.horizontal, .vertical]
             // Дорисовка: ARKit узнаёт место по сохранённой карте и продолжает в той же системе координат
-            if appendMode, let data = try? Data(contentsOf: siteFile("worldmap")),
-               let map = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: data) {
+            if appendMode {
+                isTrackingGood = false
+                guard let data = try? Data(contentsOf: siteFile("worldmap")),
+                      let map = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: data) else {
+                    appendMode = false
+                    mapStatus = "Не удалось загрузить карту ARKit"
+                    return
+                }
                 config.initialWorldMap = map
                 let d = UserDefaults.standard
                 startEstX = d.double(forKey: siteName + ".sx")
@@ -348,16 +369,240 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
     private static func close(_ c: CGContext, _ k: Int) { morph(c, max: true, k); morph(c, max: false, k) }
     private static func open(_ c: CGContext, _ k: Int) { morph(c, max: false, k); morph(c, max: true, k) }
 
+    // Все координаты уже в пикселях плана. Поворачиваем только при подборе примитивов.
+    private struct Segment {
+        let a, b: CGPoint
+        var angle: CGFloat { atan2(b.y - a.y, b.x - a.x) }
+        var length: CGFloat { hypot(b.x - a.x, b.y - a.y) }
+    }
+
+    private static func rotate(_ p: CGPoint, _ angle: CGFloat) -> CGPoint {
+        p.applying(CGAffineTransform(rotationAngle: angle))
+    }
+
+    private struct Directions {
+        var bins = [CGFloat](repeating: 0, count: 90)
+        var walls = [Segment]()
+        mutating func add(_ s: Segment, wall: Bool) {
+            guard s.length >= 1 else { return }
+            bins[(Int((s.angle * 180 / .pi).rounded()) + 180) % 90] += s.length
+            if wall { walls.append(s) }
+        }
+        var axis: CGFloat {
+            var best: CGFloat = 0, peak = 0
+            for i in bins.indices {
+                var score: CGFloat = 0
+                for j in -4...4 { score += bins[(i+j+90)%90] * CGFloat(5-abs(j)) }
+                if score > best { best = score; peak = i }
+            }
+            return CGFloat(peak) * .pi / 180
+        }
+
+        func drawWalls(_ ctx: CGContext, axis: CGFloat, scale: Double) {
+            struct Run {
+                var lo, hi, offset, weight: CGFloat
+            }
+            ctx.setLineWidth(7)
+            ctx.setLineCap(.square)
+            for angle in [axis, axis + .pi/2] {
+                var runs = [Run]()
+                for s in walls where abs(sin(s.angle-angle)) <= sin(CGFloat.pi/18) {
+                    let a = rotate(s.a, -angle), b = rotate(s.b, -angle)
+                    runs.append(Run(lo: min(a.x,b.x), hi: max(a.x,b.x),
+                                    offset: (a.y+b.y)/2, weight: s.length))
+                }
+                runs.sort { $0.offset < $1.offset }
+                func draw(_ r: Run) {
+                    guard r.hi-r.lo >= 0.4 * CGFloat(scale) else { return }
+                    ctx.move(to: rotate(CGPoint(x: r.lo, y: r.offset), angle))
+                    ctx.addLine(to: rotate(CGPoint(x: r.hi, y: r.offset), angle))
+                    ctx.strokePath()
+                }
+                var i = 0
+                while i < runs.count {
+                    var end = i+1
+                    while end < runs.count && runs[end].offset-runs[i].offset <= 4 { end += 1 }
+                    let group = runs[i..<end].sorted { $0.lo < $1.lo }
+                    var r = group[0]
+                    for next in group.dropFirst() {
+                        if next.lo-r.hi < CGFloat(scale)*0.30 {
+                            r.hi = max(r.hi, next.hi)
+                            r.weight += next.weight
+                            r.offset += (next.offset-r.offset)*next.weight/r.weight
+                        } else { draw(r); r = next }
+                    }
+                    draw(r)
+                    i = end
+                }
+            }
+        }
+    }
+
+    // Четырёхсвязные компоненты. Для очистки достаточно хранить только маленькие островки.
+    private static func regions(_ ctx: CGContext, value: UInt8, removeBelow: Double? = nil,
+                                visit: (([Int]) -> Void)? = nil) {
+        let w = ctx.width, h = ctx.height, stride = ctx.bytesPerRow
+        let data = ctx.data!.assumingMemoryBound(to: UInt8.self)
+        let mark: UInt8 = value == 0 ? 1 : 254
+        var stack = [Int](), cells = [Int]()
+        func push(_ i: Int) {
+            if data[i] == value { data[i] = mark; stack.append(i) }
+        }
+        for y in 0..<h {
+            for x in 0..<w where data[y*stride+x] == value {
+                cells.removeAll(keepingCapacity: true)
+                var border = false
+                push(y*stride+x)
+                while let i = stack.popLast() {
+                    if removeBelow == nil || Double(cells.count) < removeBelow! { cells.append(i) }
+                    let col = i % stride
+                    if col > 0 { push(i-1) } else { border = true }
+                    if col+1 < w { push(i+1) } else { border = true }
+                    if i >= stride { push(i-stride) } else { border = true }
+                    if i < (h-1)*stride { push(i+stride) } else { border = true }
+                }
+                if let limit = removeBelow {
+                    if Double(cells.count) < limit && (value != 0 || !border) {
+                        for i in cells { data[i] = 255-value }
+                    }
+                } else { visit?(cells) }
+            }
+        }
+        for y in 0..<h {
+            for i in y*stride..<(y*stride+w) where data[i] == mark { data[i] = value }
+        }
+    }
+
+    private static func hull(_ points: [CGPoint]) -> [CGPoint] {
+        let sorted = points.sorted { $0.x == $1.x ? $0.y < $1.y : $0.x < $1.x }
+        func half(_ list: [CGPoint]) -> [CGPoint] {
+            var chain = [CGPoint]()
+            for p in list {
+                while chain.count >= 2 {
+                    let a = chain[chain.count-2], b = chain[chain.count-1]
+                    if (b.x-a.x)*(p.y-a.y) > (b.y-a.y)*(p.x-a.x) { break }
+                    chain.removeLast()
+                }
+                chain.append(p)
+            }
+            return Array(chain.dropLast())
+        }
+        return half(sorted) + half(Array(sorted.reversed()))
+    }
+
+    // Минимальный прямоугольник имеет сторону, параллельную ребру выпуклой оболочки.
+    private static func box(_ points: [CGPoint], axis: CGFloat) -> (CGRect, CGFloat) {
+        let polygon = hull(points)
+        func bounds(_ angle: CGFloat) -> CGRect {
+            let transform = CGAffineTransform(rotationAngle: -angle)
+            var rect = CGRect.null
+            for p in polygon { rect = rect.union(CGRect(origin: p.applying(transform), size: .zero)) }
+            return rect
+        }
+        var angle = axis, rect = bounds(axis)
+        for i in polygon.indices {
+            let a = Segment(a: polygon[i], b: polygon[(i+1)%polygon.count]).angle
+            let r = bounds(a)
+            if r.width*r.height < rect.width*rect.height { rect = r; angle = a }
+        }
+        if abs((angle-axis).remainder(dividingBy: .pi/2)) < .pi/15 { return (bounds(axis), axis) }
+        return (rect, angle)
+    }
+
+    // Douglas–Peucker для замкнутой границы, допуск 2 дюйма.
+    private static func simplify(_ loop: [CGPoint]) -> [CGPoint] {
+        var keep = Set([0, loop.count-1])
+        var pending = [(0, loop.count-1)]
+        while let (l,r) = pending.popLast() {
+            let a = loop[l], b = loop[r], dx = b.x-a.x, dy = b.y-a.y
+            let length2 = max(1, dx*dx+dy*dy)
+            var far = l, error: CGFloat = 2
+            for i in (l+1)..<r {
+                let x = loop[i].x-a.x, y = loop[i].y-a.y
+                let t = min(1, max(0, (x*dx+y*dy)/length2))
+                let distance = hypot(x-t*dx,y-t*dy)
+                if distance > error { error = distance; far = i }
+            }
+            if far != l {
+                keep.insert(far)
+                pending.append((l,far)); pending.append((far,r))
+            }
+        }
+        return keep.sorted().map { loop[$0] }
+    }
+
+    private static func furniture(_ mask: CGContext, into output: CGContext, axis: CGFloat, scale: Double) {
+        let stride = mask.bytesPerRow, width = mask.width, height = mask.height
+        let data = mask.data!.assumingMemoryBound(to: UInt8.self)
+        regions(mask, value: 255) { cells in
+            guard Double(cells.count) >= 0.1*scale*scale else { return }
+            // Для оболочки достаточно крайних точек каждой строки.
+            var rows = [Int: (Int,Int)]()
+            for i in cells {
+                let y = i/stride, x = i%stride
+                let span = rows[y] ?? (x,x)
+                rows[y] = (min(span.0,x),max(span.1,x))
+            }
+            var points = [CGPoint]()
+            for (y,span) in rows {
+                for x in [span.0,span.1+1] {
+                    points.append(CGPoint(x:x,y:y)); points.append(CGPoint(x:x,y:y+1))
+                }
+            }
+            let (rect,angle) = box(points, axis: axis)
+            if CGFloat(cells.count) >= 0.55*rect.width*rect.height {
+                output.saveGState()
+                output.rotate(by: angle)
+                output.fill(rect)
+                output.restoreGState()
+                return
+            }
+            // Направленные рёбра пикселей, включая границы внутренних отверстий.
+            let pitch = width+1
+            var edges = [Int:[Int]]()
+            for i in cells {
+                let x = i%stride, y = i/stride, a = y*pitch+x
+                let b = a+1, c = b+pitch, d = a+pitch
+                if y == 0 || data[i-stride] == 0 { edges[a,default:[]].append(b) }
+                if x+1 == width || data[i+1] == 0 { edges[b,default:[]].append(c) }
+                if y+1 == height || data[i+stride] == 0 { edges[c,default:[]].append(d) }
+                if x == 0 || data[i-1] == 0 { edges[d,default:[]].append(a) }
+            }
+            output.beginPath()
+            for start in edges.keys.sorted() {
+                while edges[start]?.isEmpty == false {
+                    var loop = [CGPoint](), v = start
+                    repeat {
+                        loop.append(CGPoint(x:v%pitch,y:v/pitch))
+                        guard let next = edges[v]?.popLast() else { break }
+                        v = next
+                    } while v != start
+                    loop.append(loop[0])
+                    let contour = simplify(loop)
+                    if contour.count >= 4 {
+                        output.addLines(between: contour)
+                        output.closePath()
+                    }
+                }
+            }
+            output.drawPath(using: .eoFill)
+        }
+    }
+
     private func buildObstacleMap() {
         guard let frame = arSession.currentFrame else { mapStatus = "Карта: нет данных ARKit"; return }
         let meshes = frame.anchors.compactMap { $0 as? ARMeshAnchor }
         let planes = frame.anchors.compactMap { $0 as? ARPlaneAnchor }
         guard !meshes.isEmpty || !planes.isEmpty else { mapStatus = "Карта: LiDAR ничего не увидел"; return }
         mapStatus = "Строю карту..."
-        // Карта ARKit сайта — для режима «дорисовать»
+        savingMap = true
+        let group = DispatchGroup()
+        let worldURL = siteFile("worldmap")
+        group.enter()
         arSession.getCurrentWorldMap { map, _ in
+            defer { group.leave() }
             if let map = map, let data = try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true) {
-                try? data.write(to: self.siteFile("worldmap"))
+                try? data.write(to: worldURL, options: .atomic)
             }
         }
 
@@ -367,17 +612,20 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         let k = metersToInches
         let baseName = lastBaseName
         let camH = cameraHeights
-        let track = pathPoints
+        let track = appendMode ? Array(pathPoints.dropFirst()) : pathPoints
         let planSize = floorplanImage?.size
         let dir = docsDir()
         let append = appendMode
         let site = siteName
         let oldPlanURL = siteFile("plan.png")
         let floorRaw = ARMeshClassification.floor.rawValue
+        let wallRaw = ARMeshClassification.wall.rawValue
         let ceilingRaw = ARMeshClassification.ceiling.rawValue
         let d = UserDefaults.standard
 
+        group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
+            defer { group.leave() }
             func toMap(_ x: Float, _ z: Float) -> CGPoint {
                 let dx = Double(x) * k, dy = Double(z) * k
                 return CGPoint(x: offX + dx * cosA - dy * sinA, y: offY + dx * sinA + dy * cosA)
@@ -430,6 +678,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 c.setFillColor(gray: 1, alpha: 1); c.setStrokeColor(gray: 1, alpha: 1)
                 c.setLineCap(.round)
             }
+            var directions = Directions()
             // 3. Сетка: пол → проход, 0.10–1.9 м над полом → препятствие
             for (ai, a) in meshes.enumerated() {
                 let wv = worldVerts[ai], fs = a.geometry.faces, cls = a.geometry.classification
@@ -438,21 +687,41 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                     guard i0 < wv.count, i1 < wv.count, i2 < wv.count else { continue }
                     let c = cls.map { LidarMagRecorder.faceClass($0, f) } ?? 0
                     let h = (wv[i0].y + wv[i1].y + wv[i2].y) / 3 - floorY
+                    if c == wallRaw {
+                        let ids = [i0,i1,i2]
+                        var longest: Segment?
+                        for j in 0..<3 {
+                            let u = wv[ids[j]], v = wv[ids[(j+1)%3]]
+                            let edge = Segment(a: toMap(u.x,u.z), b: toMap(v.x,v.z))
+                            guard edge.length > (longest?.length ?? 0) else { continue }
+                            // Вклад в гистограмму дают почти горизонтальные рёбра.
+                            if CGFloat(abs(u.y-v.y))*CGFloat(k) <= edge.length*0.1764 {
+                                directions.add(edge, wall: false)
+                            }
+                            longest = edge
+                        }
+                        if let edge = longest, edge.length >= 1, h > 0.06, h < 1.9 {
+                            directions.walls.append(edge)
+                        }
+                        continue
+                    }
                     let tgt: CGContext
                     if c == floorRaw || abs(h) < 0.06 { tgt = free }
                     else if h > 0.10 && h < 1.9 && c != ceilingRaw { tgt = obs }
                     else { continue }
                     tgt.move(to: toMap(wv[i0].x, wv[i0].z)); tgt.addLine(to: toMap(wv[i1].x, wv[i1].z))
-                    tgt.addLine(to: toMap(wv[i2].x, wv[i2].z)); tgt.closePath(); tgt.fillPath()
+                    tgt.addLine(to: toMap(wv[i2].x, wv[i2].z)); tgt.closePath()
+                    if tgt === obs {
+                        tgt.setLineWidth(2)
+                        tgt.drawPath(using: .fillStroke)
+                    } else { tgt.fillPath() }
                 }
             }
-            // 4. Плоскости: горизонтальные внизу → проход, вертикальные → ровные линии стен/стеллажей
-            for p in planes {
-                let ws = p.geometry.boundaryVertices.map { world(p.transform, $0) }
-                guard ws.count > 2 else { continue }
-                let hs = ws.map { $0.y - floorY }
-                if p.alignment == .vertical {
-                    guard (hs.max() ?? 0) > 0.15, (hs.min() ?? 9) < 1.9 else { continue }
+            // Вертикальные плоскости задают направление даже без классификации.
+            for p in planes where p.alignment == .vertical {
+                    let ws = p.geometry.boundaryVertices.map { world(p.transform, $0) }
+                    guard ws.count > 2 else { continue }
+                    let hs = ws.map { $0.y - floorY }
                     let n = p.transform.columns.1
                     var dx = -n.z, dz = n.x
                     let len = (dx * dx + dz * dz).squareRoot(); guard len > 0.1 else { continue }
@@ -462,21 +731,32 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                     let t0 = cx * dx + cz * dz
                     let a = toMap(cx + dx * ((ts.min() ?? 0) - t0), cz + dz * ((ts.min() ?? 0) - t0))
                     let b = toMap(cx + dx * ((ts.max() ?? 0) - t0), cz + dz * ((ts.max() ?? 0) - t0))
-                    obs.setLineWidth(p.classification == .wall ? 8 : 6)
-                    obs.move(to: a); obs.addLine(to: b); obs.strokePath()
+                    let visible = (hs.max() ?? 0) > 0.15 && (hs.min() ?? 9) < 1.9
+                    directions.add(Segment(a:a,b:b), wall: visible && p.classification == .wall)
+                    if visible && p.classification != .wall && p.classification != .door && p.classification != .window {
+                        obs.setLineWidth(3)
+                        obs.move(to:a); obs.addLine(to:b); obs.strokePath()
+                    }
+            }
+            let axis = directions.axis
+            let corridor = LidarMagRecorder.grayContext(W,H)
+            corridor.setFillColor(gray:0,alpha:1)
+            corridor.fill(CGRect(x:0,y:0,width:W,height:H))
+            corridor.translateBy(x:-ox,y:-oy)
+            if track.count > 1 {
+                for ctx in [free,corridor] {
+                    ctx.setStrokeColor(gray:1,alpha:1)
+                    ctx.setLineWidth(20)
+                    ctx.setLineJoin(.round)
+                    ctx.setLineCap(.round)
+                    ctx.addLines(between:track)
+                    ctx.strokePath()
                 }
             }
-            // 5. Коридор вдоль пройденного пути (≈0.5 м)
-            if track.count > 1 {
-                free.setLineWidth(20); free.setLineJoin(.round)
-                free.addLines(between: track); free.strokePath()
-            }
-            // 6. Чистка: дыры в полу до ~15 см, одиночные точки, сомкнуть контуры
             LidarMagRecorder.close(free, 7)
+            LidarMagRecorder.close(obs, 5)
             LidarMagRecorder.open(obs, 3)
-            LidarMagRecorder.close(obs, 7)
 
-            // 7. Итог: проход = свободно И не препятствие (+ прошлая карта при дорисовке)
             let out = LidarMagRecorder.grayContext(W, H)
             out.setFillColor(gray: 0, alpha: 1); out.fill(CGRect(x: 0, y: 0, width: W, height: H))
             if append, let old = UIImage(contentsOfFile: oldPlanURL.path)?.cgImage {
@@ -485,19 +765,31 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 out.restoreGState()
             }
             let fp = free.data!.assumingMemoryBound(to: UInt8.self)
-            let op = obs.data!.assumingMemoryBound(to: UInt8.self)
             let rp = out.data!.assumingMemoryBound(to: UInt8.self)
             for y in 0..<H {
-                let fr = fp + y * free.bytesPerRow, orow = op + y * obs.bytesPerRow, rr = rp + y * out.bytesPerRow
-                for x in 0..<W {
-                    if orow[x] > 127 { rr[x] = 0 } else if fr[x] > 127 || rr[x] > 127 { rr[x] = 255 } else { rr[x] = 0 }
-                }
+                let fr = fp + y * free.bytesPerRow, rr = rp + y * out.bytesPerRow
+                for x in 0..<W { rr[x] = fr[x] > 127 || rr[x] > 127 ? 255 : 0 }
             }
+            // Заполняем только небольшие дыры до нанесения подтверждённых препятствий.
+            LidarMagRecorder.regions(out, value: 0, removeBelow: 0.03*k*k)
+            out.setFillColor(gray:0,alpha:1)
+            LidarMagRecorder.furniture(obs, into: out, axis: axis, scale:k)
+            out.saveGState()
+            out.translateBy(x:-ox,y:-oy)
+            out.setStrokeColor(gray:0,alpha:1)
+            directions.drawWalls(out, axis:axis, scale:k)
+            out.restoreGState()
+            let cp = corridor.data!.assumingMemoryBound(to: UInt8.self)
+            for y in 0..<H {
+                let cr = cp + y*corridor.bytesPerRow, rr = rp + y*out.bytesPerRow
+                for x in 0..<W where cr[x] > 127 { rr[x] = 255 }
+            }
+            LidarMagRecorder.regions(out, value: 255, removeBelow: 0.2*k*k)
             var saved: [URL] = []
             if let cg = out.makeImage(), let data = UIImage(cgImage: cg).pngData() {
                 let url = dir.appendingPathComponent(baseName + "_plan.png")
                 if (try? data.write(to: url)) != nil { saved.append(url) }
-                try? data.write(to: oldPlanURL)
+                try? data.write(to: oldPlanURL, options: .atomic)
                 d.set(W, forKey: site + ".w"); d.set(H, forKey: site + ".h")
                 d.set(ox, forKey: site + ".ox"); d.set(oy, forKey: site + ".oy")
                 d.set(offX, forKey: site + ".sx"); d.set(offY, forKey: site + ".sy")
@@ -507,6 +799,10 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 self.exportURLs.append(contentsOf: saved)
                 self.mapStatus = saved.isEmpty ? "Карта: ошибка сохранения" : "Карта готова: \(W)×\(H) px, плоскостей \(planes.count)"
             }
+        }
+        group.notify(queue: .main) {
+            self.refreshSiteMap()
+            self.savingMap = false
         }
     }
 }
@@ -731,7 +1027,7 @@ Label("Загрузить план", systemImage: "photo")
 .background(Color.blue.opacity(0.15))
 .cornerRadius(8)
 }
-.disabled(recorder.isRecording)
+.disabled(recorder.isRecording || recorder.savingMap)
 .onChange(of: selectedItem) { newItem in
 Task {
 if let data = try? await newItem?.loadTransferable(type: Data.self),
@@ -748,7 +1044,7 @@ Text("Угол: \(Int(recorder.mapRotationDeg))°")
 .font(.caption).monospacedDigit()
 Slider(value: $recorder.mapRotationDeg, in: 0...359, step: 1)
 .frame(width: 125)
-.disabled(recorder.isRecording)
+.disabled(recorder.isRecording || recorder.savingMap)
 }
 HStack(spacing: 8) {
 VStack(alignment: .leading) {
@@ -769,12 +1065,12 @@ TextField("Site", text: $recorder.siteName)
 .textFieldStyle(RoundedBorderTextFieldStyle())
 }
 }
-.disabled(recorder.isRecording)
+.disabled(recorder.isRecording || recorder.savingMap)
 Toggle(isOn: $recorder.buildMap) {
 Text("Строить карту препятствий (LiDAR)")
 .font(.caption).bold()
 }
-.disabled(recorder.isRecording)
+.disabled(recorder.isRecording || recorder.savingMap)
 .onChange(of: recorder.buildMap) { _ in
 if !recorder.buildMap { recorder.appendMode = false }
 recorder.startPreview()
@@ -784,7 +1080,7 @@ Toggle(isOn: $recorder.appendMode) {
 Text(recorder.hasSiteMap ? "Дорисовать карту «\(recorder.siteName)»" : "Дорисовать: карты «\(recorder.siteName)» ещё нет")
 .font(.caption).bold()
 }
-.disabled(recorder.isRecording || !recorder.hasSiteMap)
+.disabled(recorder.isRecording || recorder.savingMap || !recorder.hasSiteMap)
 .onChange(of: recorder.appendMode) { _ in
 recorder.startPreview()
 }
@@ -813,7 +1109,7 @@ Text(recorder.isRecording ? "ОСТАНОВИТЬ И СОХРАНИТЬ" : "НА
 .cornerRadius(12)
 }
 // В режиме дорисовки начинать только после того, как ARKit узнал место
-.disabled(!recorder.isRecording && recorder.appendMode && !recorder.isTrackingGood)
+.disabled(recorder.savingMap || (!recorder.isRecording && recorder.appendMode && !recorder.isTrackingGood))
 if !recorder.mapStatus.isEmpty {
 Text(recorder.mapStatus)
 .font(.caption)
