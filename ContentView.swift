@@ -597,12 +597,15 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         mapStatus = "Строю карту..."
         savingMap = true
         let group = DispatchGroup()
+        var canvas: (Int, Int, Double, Double)?
         let worldURL = siteFile("worldmap")
+        let stagedMap = docsDir().appendingPathComponent(UUID().uuidString + ".tmp")
+        let stagedPlan = docsDir().appendingPathComponent(UUID().uuidString + ".tmp")
         group.enter()
         arSession.getCurrentWorldMap { map, _ in
             defer { group.leave() }
             if let map = map, let data = try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true) {
-                try? data.write(to: worldURL, options: .atomic)
+                try? data.write(to: stagedMap, options: .atomic)
             }
         }
 
@@ -693,12 +696,11 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                         for j in 0..<3 {
                             let u = wv[ids[j]], v = wv[ids[(j+1)%3]]
                             let edge = Segment(a: toMap(u.x,u.z), b: toMap(v.x,v.z))
-                            guard edge.length > (longest?.length ?? 0) else { continue }
                             // Вклад в гистограмму дают почти горизонтальные рёбра.
                             if CGFloat(abs(u.y-v.y))*CGFloat(k) <= edge.length*0.1764 {
                                 directions.add(edge, wall: false)
                             }
-                            longest = edge
+                            if edge.length > (longest?.length ?? 0) { longest = edge }
                         }
                         if let edge = longest, edge.length >= 1, h > 0.06, h < 1.9 {
                             directions.walls.append(edge)
@@ -719,24 +721,24 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             }
             // Вертикальные плоскости задают направление даже без классификации.
             for p in planes where p.alignment == .vertical {
-                    let ws = p.geometry.boundaryVertices.map { world(p.transform, $0) }
-                    guard ws.count > 2 else { continue }
-                    let hs = ws.map { $0.y - floorY }
-                    let n = p.transform.columns.1
-                    var dx = -n.z, dz = n.x
-                    let len = (dx * dx + dz * dz).squareRoot(); guard len > 0.1 else { continue }
-                    dx /= len; dz /= len
-                    let ts = ws.map { $0.x * dx + $0.z * dz }
-                    let cx = ws.map { $0.x }.reduce(0, +) / Float(ws.count), cz = ws.map { $0.z }.reduce(0, +) / Float(ws.count)
-                    let t0 = cx * dx + cz * dz
-                    let a = toMap(cx + dx * ((ts.min() ?? 0) - t0), cz + dz * ((ts.min() ?? 0) - t0))
-                    let b = toMap(cx + dx * ((ts.max() ?? 0) - t0), cz + dz * ((ts.max() ?? 0) - t0))
-                    let visible = (hs.max() ?? 0) > 0.15 && (hs.min() ?? 9) < 1.9
-                    directions.add(Segment(a:a,b:b), wall: visible && p.classification == .wall)
-                    if visible && p.classification != .wall && p.classification != .door && p.classification != .window {
-                        obs.setLineWidth(3)
-                        obs.move(to:a); obs.addLine(to:b); obs.strokePath()
-                    }
+                let ws = p.geometry.boundaryVertices.map { world(p.transform, $0) }
+                guard ws.count > 2 else { continue }
+                let hs = ws.map { $0.y - floorY }
+                let n = p.transform.columns.1
+                var dx = -n.z, dz = n.x
+                let len = (dx * dx + dz * dz).squareRoot(); guard len > 0.1 else { continue }
+                dx /= len; dz /= len
+                let ts = ws.map { $0.x * dx + $0.z * dz }
+                let cx = ws.map { $0.x }.reduce(0, +) / Float(ws.count), cz = ws.map { $0.z }.reduce(0, +) / Float(ws.count)
+                let t0 = cx * dx + cz * dz
+                let a = toMap(cx + dx * ((ts.min() ?? 0) - t0), cz + dz * ((ts.min() ?? 0) - t0))
+                let b = toMap(cx + dx * ((ts.max() ?? 0) - t0), cz + dz * ((ts.max() ?? 0) - t0))
+                let visible = (hs.max() ?? 0) > 0.15 && (hs.min() ?? 9) < 1.9
+                directions.add(Segment(a:a,b:b), wall: visible && p.classification == .wall)
+                if visible && p.classification != .wall && p.classification != .door && p.classification != .window {
+                    obs.setLineWidth(3)
+                    obs.move(to:a); obs.addLine(to:b); obs.strokePath()
+                }
             }
             let axis = directions.axis
             let corridor = LidarMagRecorder.grayContext(W,H)
@@ -759,11 +761,17 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
 
             let out = LidarMagRecorder.grayContext(W, H)
             out.setFillColor(gray: 0, alpha: 1); out.fill(CGRect(x: 0, y: 0, width: W, height: H))
-            if append, let old = UIImage(contentsOfFile: oldPlanURL.path)?.cgImage {
+            if append {
+                guard let old = UIImage(contentsOfFile: oldPlanURL.path)?.cgImage,
+                      old.width == W, old.height == H else {
+                    DispatchQueue.main.async { self.mapStatus = "Не удалось прочитать прежний PNG в размере карты" }
+                    return
+                }
                 out.saveGState(); out.translateBy(x: 0, y: CGFloat(H)); out.scaleBy(x: 1, y: -1)
                 out.draw(old, in: CGRect(x: 0, y: 0, width: W, height: H))
                 out.restoreGState()
             }
+            defer { withExtendedLifetime((free, corridor)) {} }
             let fp = free.data!.assumingMemoryBound(to: UInt8.self)
             let rp = out.data!.assumingMemoryBound(to: UInt8.self)
             for y in 0..<H {
@@ -789,11 +797,10 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             if let cg = out.makeImage(), let data = UIImage(cgImage: cg).pngData() {
                 let url = dir.appendingPathComponent(baseName + "_plan.png")
                 if (try? data.write(to: url)) != nil { saved.append(url) }
-                try? data.write(to: oldPlanURL, options: .atomic)
-                d.set(W, forKey: site + ".w"); d.set(H, forKey: site + ".h")
-                d.set(ox, forKey: site + ".ox"); d.set(oy, forKey: site + ".oy")
-                d.set(offX, forKey: site + ".sx"); d.set(offY, forKey: site + ".sy")
-                d.set(ang * 180.0 / .pi, forKey: site + ".rot")
+                if (try? data.write(to: stagedPlan, options: .atomic)) != nil {
+                    let width = W, height = H, originX = ox, originY = oy
+                    DispatchQueue.main.async { canvas = (width,height,originX,originY) }
+                }
             }
             DispatchQueue.main.async {
                 self.exportURLs.append(contentsOf: saved)
@@ -801,8 +808,37 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             }
         }
         group.notify(queue: .main) {
-            self.refreshSiteMap()
-            self.savingMap = false
+            defer { self.savingMap = false }
+            guard let (width,height,originX,originY) = canvas else {
+                try? FileManager.default.removeItem(at: stagedMap)
+                self.mapStatus += " • Карта сайта не обновлена"
+                return
+            }
+            defer {
+                try? FileManager.default.removeItem(at: stagedPlan)
+                try? FileManager.default.removeItem(at: stagedMap)
+            }
+            do {
+                let fm = FileManager.default
+                guard fm.fileExists(atPath: stagedMap.path) else {
+                    self.mapStatus += " • ARKit не сохранил привязку, карта сайта не обновлена"
+                    return
+                }
+                func install(_ source: URL, _ target: URL) throws {
+                    if fm.fileExists(atPath: target.path) {
+                        _ = try fm.replaceItemAt(target, withItemAt: source)
+                    } else { try fm.moveItem(at: source, to: target) }
+                }
+                try install(stagedMap, worldURL)
+                try install(stagedPlan, oldPlanURL)
+                d.set(width, forKey: site + ".w"); d.set(height, forKey: site + ".h")
+                d.set(originX, forKey: site + ".ox"); d.set(originY, forKey: site + ".oy")
+                d.set(offX, forKey: site + ".sx"); d.set(offY, forKey: site + ".sy")
+                d.set(ang * 180.0 / .pi, forKey: site + ".rot")
+                self.refreshSiteMap()
+            } catch {
+                self.mapStatus += " • Ошибка сохранения карты сайта"
+            }
         }
     }
 }
