@@ -22,6 +22,13 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
     @Published var trackingStatus = "Ожидание запуска..."
     @Published var isTrackingGood = false
     @Published var fileURL: URL?
+    // Все файлы последней записи (CSV + карта + сетка) для экспорта
+    @Published var exportURLs: [URL] = []
+
+    // Режим построения карты препятствий из сетки LiDAR
+    @Published var buildMap = true
+    @Published var mapStatus = ""
+    private var cameraHeights: [Double] = []
     
     // Стартовые координаты на карте в пикселях/дюймах и поворот маршрута
     @Published var startEstX: Double = 0
@@ -54,8 +61,13 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
 
     func startPreview() {
         let config = ARWorldTrackingConfiguration()
-        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
-            config.sceneReconstruction = .mesh
+        // Сетка LiDAR строится только в режиме карты (без неё меньше нагрев и расход батареи)
+        if buildMap {
+            if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
+                config.sceneReconstruction = .meshWithClassification
+            } else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+                config.sceneReconstruction = .mesh
+            }
         }
         arSession.run(config, options: [.resetTracking, .removeExistingAnchors])
     }
@@ -70,6 +82,9 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         logLines = [header]
         pointsCount = 0
         fileURL = nil
+        exportURLs = []
+        mapStatus = ""
+        cameraHeights = []
         
         let offsetX = startEstX
         let offsetY = startEstY
@@ -160,6 +175,9 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 
                 self.logLines.append(line)
                 let count = self.logLines.count - 1
+
+                // Высота камеры (для оценки уровня пола, если LiDAR не распознал пол)
+                if count % 10 == 0 { self.cameraHeights.append(pos.y) }
                 
                 // Обновляем интерфейс и рисуем линию 10 раз в секунду
                 if count % 5 == 0 {
@@ -181,6 +199,9 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         locationManager.stopUpdatingHeading()
         trackingStatus = "Запись остановлена"
         saveToFile()
+        if buildMap {
+            buildObstacleMap()
+        }
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
@@ -231,21 +252,257 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         }
     }
 
+    private var lastBaseName = "ALB"
+
+    private func docsDir() -> URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
     private func saveToFile() {
         let csvString = logLines.joined(separator: "\n")
-        let fileName = "ALB_\(Int(Date().timeIntervalSince1970)).csv"
-        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent(fileName)
+        let baseName = "ALB_\(Int(Date().timeIntervalSince1970))"
+        lastBaseName = baseName
+        let url = docsDir().appendingPathComponent(baseName + ".csv")
         do {
-try csvString.write(to: url, atomically: true, encoding: .utf8)
-DispatchQueue.main.async {
-self.fileURL = url
+            try csvString.write(to: url, atomically: true, encoding: .utf8)
+            DispatchQueue.main.async {
+                self.fileURL = url
+                self.exportURLs.insert(url, at: 0)
+            }
+        } catch {
+            print("Ошибка сохранения: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Карта препятствий из сетки LiDAR
+    //
+    // Координаты карты те же, что у estX/estY: старт + поворот карты, 1 px = 1 дюйм.
+    // Результат: <имя>_obstacles.png (белое — проход, чёрное — стеллажи/стены/неизвестно),
+    //            <имя>_mesh.obj (сырая сетка в тех же координатах, Z — высота над полом в дюймах),
+    //            <имя>_map_info.txt (размер, начало координат, уровень пола).
+
+    private struct MapFace {
+        var a: CGPoint
+        var b: CGPoint
+        var c: CGPoint
+        var h: Double   // высота центра грани над полом, м
+        var cls: Int    // ARMeshClassification.rawValue
+    }
+
+    private static func faceIndices(_ fs: ARGeometryElement, _ f: Int) -> (Int, Int, Int) {
+        let base = fs.buffer.contents()
+        let n = fs.indexCountPerPrimitive
+        func idx(_ j: Int) -> Int {
+            let off = (f * n + j) * fs.bytesPerIndex
+            if fs.bytesPerIndex == 2 {
+                return Int(base.advanced(by: off).assumingMemoryBound(to: UInt16.self).pointee)
+            }
+            return Int(base.advanced(by: off).assumingMemoryBound(to: UInt32.self).pointee)
+        }
+        return (idx(0), idx(1), idx(2))
+    }
+
+    private static func faceClass(_ src: ARGeometrySource, _ f: Int) -> Int {
+        let p = src.buffer.contents().advanced(by: src.offset + src.stride * f)
+        return Int(p.assumingMemoryBound(to: UInt8.self).pointee)
+    }
+
+    private static func median<T: Comparable>(_ a: [T]) -> T {
+        let s = a.sorted()
+        return s[s.count / 2]
+    }
+
+    private func buildObstacleMap() {
+        guard let frame = arSession.currentFrame else {
+            mapStatus = "Карта: нет данных ARKit"
+            return
+        }
+        let anchors = frame.anchors.compactMap { $0 as? ARMeshAnchor }
+        guard !anchors.isEmpty else {
+            mapStatus = "Карта: сетка LiDAR пуста"
+            return
+        }
+        mapStatus = "Строю карту..."
+
+        let offX = startEstX
+        let offY = startEstY
+        let ang = mapRotationDeg * .pi / 180.0
+        let cosA = cos(ang)
+        let sinA = sin(ang)
+        let k = metersToInches
+        let baseName = lastBaseName
+        let camH = cameraHeights
+        let track = pathPoints
+        let planSize = floorplanImage?.size
+        let dir = docsDir()
+        let floorRaw = ARMeshClassification.floor.rawValue
+        let ceilingRaw = ARMeshClassification.ceiling.rawValue
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            // Тот же перевод, что и для estX/estY
+            func toMap(_ x: Float, _ z: Float) -> CGPoint {
+                let dx = Double(x) * k
+                let dy = Double(z) * k
+                return CGPoint(x: offX + dx * cosA - dy * sinA, y: offY + dx * sinA + dy * cosA)
+            }
+
+            // 1. Вершины в мировых координатах ARKit (Y — вверх, по гравитации)
+            var worldVerts: [[SIMD3<Float>]] = []
+            var floorYs: [Float] = []
+            for anchor in anchors {
+                let g = anchor.geometry
+                let vs = g.vertices
+                let vptr = vs.buffer.contents()
+                var wv = [SIMD3<Float>]()
+                wv.reserveCapacity(vs.count)
+                for i in 0..<vs.count {
+                    let p = vptr.advanced(by: vs.offset + vs.stride * i)
+                        .assumingMemoryBound(to: (Float, Float, Float).self).pointee
+                    let w = anchor.transform * SIMD4<Float>(p.0, p.1, p.2, 1)
+                    wv.append(SIMD3<Float>(w.x, w.y, w.z))
+                }
+                worldVerts.append(wv)
+                if let cls = g.classification {
+                    let fs = g.faces
+                    for f in 0..<fs.count where LidarMagRecorder.faceClass(cls, f) == floorRaw {
+                        floorYs.append(wv[LidarMagRecorder.faceIndices(fs, f).0].y)
+                    }
+                }
+            }
+
+            // 2. Уровень пола: по граням «пол», иначе по высоте камеры
+            let floorY: Float
+            if floorYs.count > 50 {
+                floorY = LidarMagRecorder.median(floorYs)
+            } else if !camH.isEmpty {
+                floorY = Float(LidarMagRecorder.median(camH)) - 1.35
+            } else {
+                floorY = worldVerts.joined().map { $0.y }.min() ?? 0
+            }
+
+            // 3. Грани в координатах карты + OBJ
+            var faces: [MapFace] = []
+            var objLines: [String] = ["# LidarMagScanner mesh: X,Y = estX/estY px (1 px = 1 inch), Z = height above floor (inch)"]
+            var objFaces: [Int: [String]] = [:]
+            var vOffset = 1
+            for (ai, anchor) in anchors.enumerated() {
+                let g = anchor.geometry
+                let wv = worldVerts[ai]
+                for v in wv {
+                    let m = toMap(v.x, v.z)
+                    objLines.append(String(format: "v %.1f %.1f %.1f", Double(m.x), Double(m.y), Double(v.y - floorY) * k))
+                }
+                let fs = g.faces
+                for f in 0..<fs.count {
+                    let (i0, i1, i2) = LidarMagRecorder.faceIndices(fs, f)
+                    guard i0 < wv.count, i1 < wv.count, i2 < wv.count else { continue }
+                    let cls = g.classification.map { LidarMagRecorder.faceClass($0, f) } ?? 0
+                    let p0 = wv[i0], p1 = wv[i1], p2 = wv[i2]
+                    let h = Double((p0.y + p1.y + p2.y) / 3 - floorY)
+                    faces.append(MapFace(a: toMap(p0.x, p0.z), b: toMap(p1.x, p1.z), c: toMap(p2.x, p2.z), h: h, cls: cls))
+                    objFaces[cls, default: []].append("f \(i0 + vOffset) \(i1 + vOffset) \(i2 + vOffset)")
+                }
+                vOffset += wv.count
+            }
+            let clsNames = [0: "none", 1: "wall", 2: "floor", 3: "ceiling", 4: "table", 5: "seat", 6: "window", 7: "door"]
+            for (c, lines) in objFaces.sorted(by: { $0.key < $1.key }) {
+                objLines.append("g \(clsNames[c] ?? "cls\(c)")")
+                objLines.append(contentsOf: lines)
+            }
+
+            // 4. Размер холста: как у загруженного плана, иначе по габаритам сетки
+            var originX = 0.0, originY = 0.0
+            var W = 0, H = 0
+            if let s = planSize, s.width > 0, s.height > 0 {
+                W = Int(s.width.rounded())
+                H = Int(s.height.rounded())
+            } else {
+                let pts = faces.flatMap { [$0.a, $0.b, $0.c] } + track
+                let xs = pts.map { Double($0.x) }
+                let ys = pts.map { Double($0.y) }
+                let margin = 40.0
+                originX = (xs.min() ?? 0) - margin
+                originY = (ys.min() ?? 0) - margin
+                W = Int((xs.max() ?? 0) - originX + margin)
+                H = Int((ys.max() ?? 0) - originY + margin)
+            }
+            W = min(max(W, 1), 8000)
+            H = min(max(H, 1), 8000)
+
+            // 5. Рисуем чёрно-белую карту
+            let fmt = UIGraphicsImageRendererFormat()
+            fmt.scale = 1
+            fmt.opaque = true
+            let renderer = UIGraphicsImageRenderer(size: CGSize(width: W, height: H), format: fmt)
+            let img = renderer.image { ctx in
+                let cg = ctx.cgContext
+                cg.setShouldAntialias(false)
+                cg.setFillColor(UIColor.black.cgColor)
+                cg.fill(CGRect(x: 0, y: 0, width: W, height: H))
+                cg.translateBy(x: -originX, y: -originY)
+
+                func addTri(_ f: MapFace) {
+                    cg.move(to: f.a)
+                    cg.addLine(to: f.b)
+                    cg.addLine(to: f.c)
+                    cg.closePath()
+                }
+                // Свободно: пол, увиденный лидаром
+                cg.setFillColor(UIColor.white.cgColor)
+                for f in faces where f.cls == floorRaw || abs(f.h) < 0.08 {
+                    addTri(f)
+                    cg.fillPath()
+                }
+                // Свободно: коридор вдоль пройденного пути (20 px ≈ 0.5 м)
+                if track.count > 1 {
+                    cg.setStrokeColor(UIColor.white.cgColor)
+                    cg.setLineWidth(20)
+                    cg.setLineCap(.round)
+                    cg.setLineJoin(.round)
+                    cg.addLines(between: track)
+                    cg.strokePath()
+                }
+                // Препятствия: всё от 0.15 до 1.9 м над полом, кроме пола и потолка
+                cg.setFillColor(UIColor.black.cgColor)
+                cg.setStrokeColor(UIColor.black.cgColor)
+                cg.setLineWidth(2)
+                for f in faces where f.h > 0.15 && f.h < 1.9 && f.cls != floorRaw && f.cls != ceilingRaw {
+                    addTri(f)
+                    cg.drawPath(using: .fillStroke)
+                }
+            }
+
+            // 6. Сохраняем файлы
+            var saved: [URL] = []
+            let pngURL = dir.appendingPathComponent(baseName + "_obstacles.png")
+            let objURL = dir.appendingPathComponent(baseName + "_mesh.obj")
+            let infoURL = dir.appendingPathComponent(baseName + "_map_info.txt")
+            let info = """
+            width_px=\(W)
+            height_px=\(H)
+            origin_x_px=\(originX)
+            origin_y_px=\(originY)
+            px_per_inch=1
+            start_estX=\(offX)
+            start_estY=\(offY)
+            map_rotation_deg=\(ang * 180.0 / .pi)
+            floor_y_arkit_m=\(floorY)
+            floor_from=\(floorYs.count > 50 ? "lidar_floor" : "camera_height")
+            mesh_anchors=\(anchors.count)
+            mesh_faces=\(faces.count)
+            """
+            if let data = img.pngData(), (try? data.write(to: pngURL)) != nil { saved.append(pngURL) }
+            if (try? objLines.joined(separator: "\n").write(to: objURL, atomically: true, encoding: .utf8)) != nil { saved.append(objURL) }
+            if (try? info.write(to: infoURL, atomically: true, encoding: .utf8)) != nil { saved.append(infoURL) }
+
+            DispatchQueue.main.async {
+                self.exportURLs.append(contentsOf: saved)
+                self.mapStatus = saved.isEmpty ? "Карта: ошибка сохранения" : "Карта готова: \(W)×\(H) px, граней \(faces.count)"
+            }
+        }
+    }
 }
-} catch {
-print("Ошибка сохранения: (error.localizedDescription)")
-}
-}
-}
+
 struct ARCameraPreviewView: UIViewRepresentable {
 let session: ARSession
 let showMesh: Bool
@@ -304,7 +561,7 @@ if tapMode == .setStart {
 recorder.startEstX = round(px)
 recorder.startEstY = round(py)
 recorder.pathPoints = [CGPoint(x: recorder.startEstX, y: recorder.startEstY)]
-recorder.currentPos = "estX: (Int(recorder.startEstX)) | estY: (Int(recorder.startEstY))"
+recorder.currentPos = "estX: \(Int(recorder.startEstX)) | estY: \(Int(recorder.startEstY))"
 tapMode = .setDirection
 } else {
 let vx = px - recorder.startEstX
@@ -346,7 +603,7 @@ Circle()
 .position(startScreen)
 if let last = recorder.pathPoints.last {
 Circle()
-.fill(Color.red)
+.fill(Color.blue)
 .frame(width: 10 / zoomScale, height: 10 / zoomScale)
 .position(x: baseOffsetX + last.x * baseScale,
 y: baseOffsetY + last.y * baseScale)
@@ -384,7 +641,7 @@ lastPanOffset = .zero
 }
 }) {
 let zoomText = String(format: "%.1fx", Double(zoomScale))
-Text("Сброс зума ((zoomText))")
+Text("Сброс зума (\(zoomText))")
 .font(.caption2).bold()
 .padding(.horizontal, 8).padding(.vertical, 4)
 .background(Color.black.opacity(0.65))
@@ -479,7 +736,7 @@ tapMode = .setStart
 }
 }
 Spacer()
-Text("Угол: (Int(recorder.mapRotationDeg))°")
+Text("Угол: \(Int(recorder.mapRotationDeg))°")
 .font(.caption).monospacedDigit()
 Slider(value: $recorder.mapRotationDeg, in: 0...359, step: 1)
 .frame(width: 125)
@@ -505,11 +762,19 @@ TextField("Site", text: $recorder.siteName)
 }
 }
 .disabled(recorder.isRecording)
+Toggle(isOn: $recorder.buildMap) {
+Text("Строить карту препятствий (LiDAR)")
+.font(.caption).bold()
+}
+.disabled(recorder.isRecording)
+.onChange(of: recorder.buildMap) { _ in
+recorder.startPreview()
+}
 HStack {
 Text(recorder.currentPos)
 .font(.system(.subheadline, design: .monospaced)).bold()
 Spacer()
-Text("Строк: (recorder.pointsCount)")
+Text("Строк: \(recorder.pointsCount)")
 .font(.caption)
 .foregroundColor(.secondary)
 }
@@ -525,8 +790,15 @@ Text(recorder.isRecording ? "ОСТАНОВИТЬ И СОХРАНИТЬ" : "НА
 .foregroundColor(.white)
 .cornerRadius(12)
 }
-if let url = recorder.fileURL, !recorder.isRecording {
-ShareLink("Экспортировать CSV на ПК", item: url)
+if !recorder.mapStatus.isEmpty {
+Text(recorder.mapStatus)
+.font(.caption)
+.foregroundColor(.secondary)
+}
+if !recorder.exportURLs.isEmpty, !recorder.isRecording {
+ShareLink(items: recorder.exportURLs) {
+Text(recorder.exportURLs.count > 1 ? "Экспортировать файлы на ПК (\(recorder.exportURLs.count))" : "Экспортировать CSV на ПК")
+}
 .padding(.vertical, 10)
 .frame(maxWidth: .infinity)
 .background(Color.green.opacity(0.15))
