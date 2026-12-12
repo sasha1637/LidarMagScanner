@@ -416,7 +416,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 W = Int(s.width.rounded()); H = Int(s.height.rounded())
             } else {
                 var xs = track.map { Double($0.x) }, ys = track.map { Double($0.y) }
-                for wv in worldVerts { for v in wv { let m = toMap(v.x, v.z); xs.append(Double(m.x)); ys.append(Double(m.y)) } }
+                for wv in worldVerts { for v in wv where abs(v.y - floorY) < 0.06 { let m = toMap(v.x, v.z); xs.append(Double(m.x)); ys.append(Double(m.y)) } }
                 ox = (xs.min() ?? 0) - 40; oy = (ys.min() ?? 0) - 40
                 W = Int((xs.max() ?? 0) - ox + 40); H = Int((ys.max() ?? 0) - oy + 40)
             }
@@ -451,12 +451,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 let ws = p.geometry.boundaryVertices.map { world(p.transform, $0) }
                 guard ws.count > 2 else { continue }
                 let hs = ws.map { $0.y - floorY }
-                if p.alignment == .horizontal {
-                    guard abs(hs.reduce(0, +) / Float(hs.count)) < 0.1 else { continue }
-                    free.move(to: toMap(ws[0].x, ws[0].z))
-                    for v in ws.dropFirst() { free.addLine(to: toMap(v.x, v.z)) }
-                    free.closePath(); free.fillPath()
-                } else {
+                if p.alignment == .vertical {
                     guard (hs.max() ?? 0) > 0.15, (hs.min() ?? 9) < 1.9 else { continue }
                     let n = p.transform.columns.1
                     var dx = -n.z, dz = n.x
@@ -467,7 +462,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                     let t0 = cx * dx + cz * dz
                     let a = toMap(cx + dx * ((ts.min() ?? 0) - t0), cz + dz * ((ts.min() ?? 0) - t0))
                     let b = toMap(cx + dx * ((ts.max() ?? 0) - t0), cz + dz * ((ts.max() ?? 0) - t0))
-                    obs.setLineWidth(p.classification == .wall ? 6 : 4)
+                    obs.setLineWidth(p.classification == .wall ? 8 : 6)
                     obs.move(to: a); obs.addLine(to: b); obs.strokePath()
                 }
             }
