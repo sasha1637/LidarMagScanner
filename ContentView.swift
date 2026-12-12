@@ -41,6 +41,17 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             FileManager.default.fileExists(atPath: siteFile($0).path)
         }
     }
+    struct PlanPreview {
+        let image: UIImage
+        let origin: CGPoint
+        let estimatedFloor: Bool
+    }
+    @Published private(set) var livePlan: PlanPreview?
+    @Published private(set) var cameraAngle: Double?
+    private let planQueue = DispatchQueue(label: "scanner.plan", qos: .userInitiated)
+    private var rendering = false
+    private var generation = 0
+    private var nextPreview = 0.0
     private var cameraHeights: [Double] = []
     
     // Стартовые координаты на карте в пикселях/дюймах и поворот маршрута
@@ -50,6 +61,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
     @Published var siteName: String = "my" {
         didSet {
             if oldValue != siteName {
+                livePlan = nil
                 appendMode = false
                 refreshSiteMap()
             }
@@ -126,7 +138,13 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         fileURL = nil
         exportURLs = []
         mapStatus = ""
+        generation += 1
+        nextPreview = 0
+        livePlan = nil
+        cameraAngle = nil
+        lock.lock()
         cameraHeights = []
+        lock.unlock()
         
         let offsetX = startEstX
         let offsetY = startEstY
@@ -219,7 +237,11 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 let count = self.logLines.count - 1
 
                 // Высота камеры (для оценки уровня пола, если LiDAR не распознал пол)
-                if count % 10 == 0 { self.cameraHeights.append(pos.y) }
+                if count % 10 == 0 {
+                    self.lock.lock()
+                    self.cameraHeights.append(pos.y)
+                    self.lock.unlock()
+                }
                 
                 // Обновляем интерфейс и рисуем линию 10 раз в секунду
                 if count % 5 == 0 {
@@ -235,6 +257,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
     }
 
     func stop() {
+        generation += 1
         isRecording = false
         motionManager.stopDeviceMotionUpdates()
         motionManager.stopMagnetometerUpdates()
@@ -262,6 +285,16 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         latestPose = (x, y, z)
         lock.unlock()
         frameCounter += 1
+        // ARSession вызывает делегат на главной очереди. В обработку не передаём ARFrame.
+        if buildMap && isRecording && frameCounter % 6 == 0 {
+            let forward = frame.camera.transform.columns.2
+            let dx = -Double(forward.x), dy = -Double(forward.z)
+            cameraAngle = hypot(dx,dy) > 0.15 ? atan2(dy,dx) + mapRotationDeg * .pi/180 : nil
+            if !rendering && frame.timestamp >= nextPreview {
+                nextPreview = frame.timestamp + 0.85
+                buildObstacleMap(preview: true)
+            }
+        }
         if buildMap && frameCounter % 30 == 0 {
             let n = frame.anchors.reduce(0) { $0 + ($1 is ARPlaneAnchor ? 1 : 0) }
             DispatchQueue.main.async { self.planesCount = n }
@@ -589,23 +622,64 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         }
     }
 
-    private func buildObstacleMap() {
+    private enum Slice {
+        static let low: Float = 0.50
+        static let high: Float = 1.80
+
+        static func intersects(_ bottom: Float, _ top: Float) -> Bool {
+            top >= low && bottom <= high
+        }
+
+        // Отсекаем части треугольников и плоскостей за пределами слоя.
+        static func clip(_ vertices: [SIMD3<Float>], floor: Float) -> [SIMD3<Float>] {
+            var polygon = vertices
+            for bound in [floor + low, floor + high] {
+                guard var previous = polygon.last else { return [] }
+                var result = [SIMD3<Float>]()
+                let lower = bound == floor + low
+                var inside = lower ? previous.y >= bound : previous.y <= bound
+                for point in polygon {
+                    let keep = lower ? point.y >= bound : point.y <= bound
+                    if keep != inside {
+                        let t = (bound - previous.y)/(point.y - previous.y)
+                        result.append(previous + (point - previous)*t)
+                    }
+                    if keep { result.append(point) }
+                    previous = point
+                    inside = keep
+                }
+                polygon = result
+            }
+            return polygon
+        }
+    }
+
+    private func buildObstacleMap(preview: Bool = false) {
         guard let frame = arSession.currentFrame else { mapStatus = "Карта: нет данных ARKit"; return }
         let meshes = frame.anchors.compactMap { $0 as? ARMeshAnchor }
         let planes = frame.anchors.compactMap { $0 as? ARPlaneAnchor }
-        guard !meshes.isEmpty || !planes.isEmpty else { mapStatus = "Карта: LiDAR ничего не увидел"; return }
-        mapStatus = "Строю карту..."
-        savingMap = true
+        guard !meshes.isEmpty || !planes.isEmpty else {
+            if !preview { mapStatus = "Карта: LiDAR ничего не увидел" }
+            return
+        }
+        let token = generation
+        rendering = true
+        if !preview {
+            mapStatus = "Строю карту..."
+            savingMap = true
+        }
         let group = DispatchGroup()
         var canvas: (Int, Int, Double, Double)?
         let worldURL = siteFile("worldmap")
         let stagedMap = docsDir().appendingPathComponent(UUID().uuidString + ".tmp")
         let stagedPlan = docsDir().appendingPathComponent(UUID().uuidString + ".tmp")
-        group.enter()
-        arSession.getCurrentWorldMap { map, _ in
-            defer { group.leave() }
-            if let map = map, let data = try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true) {
-                try? data.write(to: stagedMap, options: .atomic)
+        if !preview {
+            group.enter()
+            arSession.getCurrentWorldMap { map, _ in
+                defer { group.leave() }
+                if let map = map, let data = try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true) {
+                    try? data.write(to: stagedMap, options: .atomic)
+                }
             }
         }
 
@@ -614,8 +688,10 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         let cosA = cos(ang), sinA = sin(ang)
         let k = metersToInches
         let baseName = lastBaseName
+        lock.lock()
         let camH = cameraHeights
-        let track = appendMode ? Array(pathPoints.dropFirst()) : pathPoints
+        lock.unlock()
+        let track = Array(pathPoints.dropFirst(appendMode ? 1 : 0))
         let planSize = floorplanImage?.size
         let dir = docsDir()
         let append = appendMode
@@ -627,8 +703,11 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         let d = UserDefaults.standard
 
         group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { group.leave() }
+        planQueue.async {
+            defer {
+                group.leave()
+                DispatchQueue.main.async { self.rendering = false }
+            }
             func toMap(_ x: Float, _ z: Float) -> CGPoint {
                 let dx = Double(x) * k, dy = Double(z) * k
                 return CGPoint(x: offX + dx * cosA - dy * sinA, y: offY + dx * sinA + dy * cosA)
@@ -655,8 +734,16 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                     }
                 }
             }
-            let floorY: Float = floorYs.count > 50 ? LidarMagRecorder.median(floorYs)
-                : (!camH.isEmpty ? Float(LidarMagRecorder.median(camH)) - 1.35 : 0)
+            let floors = planes.filter { $0.alignment == .horizontal && $0.classification == .floor }
+            let estimated = floorYs.count < 12 && floors.isEmpty
+            let floorY: Float
+            if floorYs.count >= 12 {
+                floorY = LidarMagRecorder.median(floorYs)
+            } else if !floors.isEmpty {
+                floorY = LidarMagRecorder.median(floors.map { $0.transform.columns.3.y })
+            } else {
+                floorY = camH.isEmpty ? -1.35 : Float(LidarMagRecorder.median(camH)) - 1.35
+            }
 
             // 2. Размер холста: как у плана / как в прошлый раз (дорисовка) / по габаритам
             var ox = 0.0, oy = 0.0, W = 0, H = 0
@@ -666,10 +753,29 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             } else if let s = planSize, s.width > 0 {
                 W = Int(s.width.rounded()); H = Int(s.height.rounded())
             } else {
-                var xs = track.map { Double($0.x) }, ys = track.map { Double($0.y) }
-                for wv in worldVerts { for v in wv where abs(v.y - floorY) < 0.06 { let m = toMap(v.x, v.z); xs.append(Double(m.x)); ys.append(Double(m.y)) } }
-                ox = (xs.min() ?? 0) - 40; oy = (ys.min() ?? 0) - 40
-                W = Int((xs.max() ?? 0) - ox + 40); H = Int((ys.max() ?? 0) - oy + 40)
+                var bounds = CGRect.null
+                func include(_ point: CGPoint) {
+                    bounds = bounds.union(CGRect(origin: point, size: .zero))
+                }
+                for point in track { include(point) }
+                for vertices in worldVerts {
+                    for v in vertices where preview || abs(v.y-floorY) < 0.06 {
+                        include(toMap(v.x,v.z))
+                    }
+                }
+                if preview {
+                    for plane in planes where plane.alignment == .vertical {
+                        for vertex in plane.geometry.boundaryVertices {
+                            let p = world(plane.transform,vertex)
+                            include(toMap(p.x,p.z))
+                        }
+                    }
+                }
+                if bounds.isNull { include(.zero) }
+                ox = Double(bounds.minX) - 40
+                oy = Double(bounds.minY) - 40
+                W = Int(bounds.width + 80)
+                H = Int(bounds.height + 80)
             }
             W = min(max(W, 1), 8000); H = min(max(H, 1), 8000)
 
@@ -681,8 +787,9 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 c.setFillColor(gray: 1, alpha: 1); c.setStrokeColor(gray: 1, alpha: 1)
                 c.setLineCap(.round)
             }
+            obs.setLineWidth(3)
             var directions = Directions()
-            // 3. Сетка: пол → проход, 0.10–1.9 м над полом → препятствие
+            // 3. Сетка: пол → проход, 0.50–1.80 м над полом → препятствие
             for (ai, a) in meshes.enumerated() {
                 let wv = worldVerts[ai], fs = a.geometry.faces, cls = a.geometry.classification
                 for f in 0..<fs.count {
@@ -690,53 +797,52 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                     guard i0 < wv.count, i1 < wv.count, i2 < wv.count else { continue }
                     let c = cls.map { LidarMagRecorder.faceClass($0, f) } ?? 0
                     let h = (wv[i0].y + wv[i1].y + wv[i2].y) / 3 - floorY
+                    let u = wv[i0], v = wv[i1], w = wv[i2]
+                    if c == floorRaw || (abs(h) < 0.06 && c != wallRaw) {
+                        free.move(to: toMap(u.x,u.z))
+                        free.addLine(to: toMap(v.x,v.z))
+                        free.addLine(to: toMap(w.x,w.z))
+                        free.closePath()
+                        free.fillPath()
+                        continue
+                    }
+                    let bottom = min(u.y,v.y,w.y) - floorY
+                    let top = max(u.y,v.y,w.y) - floorY
+                    guard c != ceilingRaw, Slice.intersects(bottom,top) else { continue }
+                    let polygon = bottom >= Slice.low && top <= Slice.high
+                        ? [u,v,w] : Slice.clip([u,v,w], floor: floorY)
+                    guard polygon.count >= 3 else { continue }
                     if c == wallRaw {
-                        let ids = [i0,i1,i2]
                         var longest: Segment?
-                        for j in 0..<3 {
-                            let u = wv[ids[j]], v = wv[ids[(j+1)%3]]
-                            let edge = Segment(a: toMap(u.x,u.z), b: toMap(v.x,v.z))
-                            // Вклад в гистограмму дают почти горизонтальные рёбра.
-                            if CGFloat(abs(u.y-v.y))*CGFloat(k) <= edge.length*0.1764 {
+                        for j in polygon.indices {
+                            let p = polygon[j], q = polygon[(j+1)%polygon.count]
+                            let edge = Segment(a: toMap(p.x,p.z), b: toMap(q.x,q.z))
+                            if CGFloat(abs(p.y-q.y))*CGFloat(k) <= edge.length*0.1764 {
                                 directions.add(edge, wall: false)
                             }
                             if edge.length > (longest?.length ?? 0) { longest = edge }
                         }
-                        if let edge = longest, edge.length >= 1, h > 0.06, h < 1.9 {
-                            directions.walls.append(edge)
-                        }
-                        continue
+                        if let edge = longest, edge.length >= 1 { directions.walls.append(edge) }
+                    } else {
+                        obs.addLines(between: polygon.map { toMap($0.x,$0.z) })
+                        obs.closePath()
+                        obs.drawPath(using: .fillStroke)
                     }
-                    let tgt: CGContext
-                    if c == floorRaw || abs(h) < 0.06 { tgt = free }
-                    else if h > 0.10 && h < 1.9 && c != ceilingRaw { tgt = obs }
-                    else { continue }
-                    tgt.move(to: toMap(wv[i0].x, wv[i0].z)); tgt.addLine(to: toMap(wv[i1].x, wv[i1].z))
-                    tgt.addLine(to: toMap(wv[i2].x, wv[i2].z)); tgt.closePath()
-                    if tgt === obs {
-                        tgt.setLineWidth(2)
-                        tgt.drawPath(using: .fillStroke)
-                    } else { tgt.fillPath() }
                 }
             }
-            // Вертикальные плоскости задают направление даже без классификации.
             for p in planes where p.alignment == .vertical {
-                let ws = p.geometry.boundaryVertices.map { world(p.transform, $0) }
-                guard ws.count > 2 else { continue }
-                let hs = ws.map { $0.y - floorY }
+                let boundary = p.geometry.boundaryVertices.map { world(p.transform, $0) }
+                let ws = Slice.clip(boundary, floor: floorY)
+                guard ws.count >= 3 else { continue }
                 let n = p.transform.columns.1
-                var dx = -n.z, dz = n.x
-                let len = (dx * dx + dz * dz).squareRoot(); guard len > 0.1 else { continue }
-                dx /= len; dz /= len
+                let dx = -n.z, dz = n.x
                 let ts = ws.map { $0.x * dx + $0.z * dz }
-                let cx = ws.map { $0.x }.reduce(0, +) / Float(ws.count), cz = ws.map { $0.z }.reduce(0, +) / Float(ws.count)
-                let t0 = cx * dx + cz * dz
-                let a = toMap(cx + dx * ((ts.min() ?? 0) - t0), cz + dz * ((ts.min() ?? 0) - t0))
-                let b = toMap(cx + dx * ((ts.max() ?? 0) - t0), cz + dz * ((ts.max() ?? 0) - t0))
-                let visible = (hs.max() ?? 0) > 0.15 && (hs.min() ?? 9) < 1.9
-                directions.add(Segment(a:a,b:b), wall: visible && p.classification == .wall)
-                if visible && p.classification != .wall && p.classification != .door && p.classification != .window {
-                    obs.setLineWidth(3)
+                guard let lo = ts.indices.min(by: { ts[$0] < ts[$1] }),
+                      let hi = ts.indices.max(by: { ts[$0] < ts[$1] }) else { continue }
+                let a = toMap(ws[lo].x,ws[lo].z), b = toMap(ws[hi].x,ws[hi].z)
+                directions.add(Segment(a:a,b:b), wall: p.classification == .wall)
+                if p.classification != .wall && p.classification != .door && p.classification != .window {
+                    obs.setLineWidth(4)
                     obs.move(to:a); obs.addLine(to:b); obs.strokePath()
                 }
             }
@@ -764,7 +870,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             if append {
                 guard let old = UIImage(contentsOfFile: oldPlanURL.path)?.cgImage,
                       old.width == W, old.height == H else {
-                    DispatchQueue.main.async { self.mapStatus = "Не удалось прочитать прежний PNG в размере карты" }
+                    if !preview { DispatchQueue.main.async { self.mapStatus = "Не удалось прочитать прежний PNG в размере карты" } }
                     return
                 }
                 out.saveGState(); out.translateBy(x: 0, y: CGFloat(H)); out.scaleBy(x: 1, y: -1)
@@ -781,6 +887,12 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             // Заполняем только небольшие дыры до нанесения подтверждённых препятствий.
             LidarMagRecorder.regions(out, value: 0, removeBelow: 0.03*k*k)
             out.setFillColor(gray:0,alpha:1)
+            if preview {
+                for y in 0..<H {
+                    let row = rp + y*out.bytesPerRow
+                    for x in 0..<W where row[x] == 0 { row[x] = 158 }
+                }
+            }
             LidarMagRecorder.furniture(obs, into: out, axis: axis, scale:k)
             out.saveGState()
             out.translateBy(x:-ox,y:-oy)
@@ -793,6 +905,14 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 for x in 0..<W where cr[x] > 127 { rr[x] = 255 }
             }
             LidarMagRecorder.regions(out, value: 255, removeBelow: 0.2*k*k)
+            if let cg = out.makeImage() {
+                let plan = PlanPreview(image: UIImage(cgImage: cg), origin: CGPoint(x: ox,y: oy),
+                                       estimatedFloor: estimated)
+                DispatchQueue.main.async {
+                    if self.generation == token { self.livePlan = plan }
+                }
+            }
+            if preview { return }
             var saved: [URL] = []
             if let cg = out.makeImage(), let data = UIImage(cgImage: cg).pngData() {
                 let url = dir.appendingPathComponent(baseName + "_plan.png")
@@ -807,6 +927,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 self.mapStatus = saved.isEmpty ? "Карта: ошибка сохранения" : "Карта готова: \(W)×\(H) px, плоскостей \(planes.count)"
             }
         }
+        if preview { return }
         group.notify(queue: .main) {
             defer { self.savingMap = false }
             guard let (width,height,originX,originY) = canvas else {
@@ -1009,7 +1130,82 @@ Text("Нажмите «Загрузить план», чтобы выбрать 
 }
 }
 }
+private struct LivePlanView: View {
+    @ObservedObject var recorder: LidarMagRecorder
+    @State private var nearby = false
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Label("План сверху", systemImage: "map.fill").font(.headline)
+                Spacer()
+                Picker("Масштаб", selection: $nearby) {
+                    Text("Весь").tag(false)
+                    Text("Рядом").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 156)
+            }
+            if let plan = recorder.livePlan {
+                Canvas { context, size in
+                    let image = plan.image
+                    let center = CGPoint(x: size.width/2, y: size.height/2)
+                    let origin = plan.origin
+                    let point = recorder.pathPoints.last ?? origin
+                    let fit = min(size.width/image.size.width, size.height/image.size.height)
+                    let scale = nearby ? min(size.width,size.height)/(6*39.37007874) : fit
+                    let focus = nearby ? CGPoint(x: point.x-origin.x, y: point.y-origin.y)
+                        : CGPoint(x: image.size.width/2, y: image.size.height/2)
+                    let rect = CGRect(x: center.x-focus.x*scale, y: center.y-focus.y*scale,
+                                      width: image.size.width*scale, height: image.size.height*scale)
+                    context.draw(Image(uiImage: image).interpolation(.none), in: rect)
+                    if recorder.isRecording {
+                        let x = rect.minX + (point.x-origin.x)*scale
+                        let y = rect.minY + (point.y-origin.y)*scale
+                        if let angle = recorder.cameraAngle {
+                            var arrow = Path()
+                            arrow.move(to: CGPoint(x:x,y:y))
+                            for a in [angle-0.35,angle+0.35] {
+                                arrow.addLine(to: CGPoint(x:x+CGFloat(cos(a))*24,y:y+CGFloat(sin(a))*24))
+                            }
+                            arrow.closeSubpath()
+                            context.fill(arrow, with: .color(.blue))
+                        }
+                        let dot = Path(ellipseIn: CGRect(x:x-6,y:y-6,width:12,height:12))
+                        context.fill(dot, with: .color(.blue))
+                        context.stroke(dot, with: .color(.white), lineWidth: 2)
+                    }
+                    let meter = scale * 39.37007874
+                    if meter < size.width-64 {
+                        let bar = CGRect(x:12,y:size.height-22,width:meter,height:3)
+                        context.fill(Path(bar.insetBy(dx:-2,dy:-2)), with: .color(.white))
+                        context.fill(Path(bar), with: .color(.black))
+                        context.draw(Text("1 м").font(.caption.bold()).foregroundColor(.blue),
+                                     at: CGPoint(x:bar.maxX+20,y:bar.midY))
+                    }
+                }
+                .frame(height: 300)
+                .background(Color(white: 0.62))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                if recorder.isRecording {
+                    Text("Белое — проход · Чёрное — препятствия · Серое — не изучено")
+                        .font(.caption2)
+                }
+                if plan.estimatedFloor {
+                    Text("Высота пола приблизительная. Покажите пол камере.")
+                        .font(.caption).foregroundColor(.orange)
+                }
+            } else {
+                ProgressView("Покажите пол и стены")
+                    .frame(maxWidth: .infinity, minHeight: 300)
+            }
+            Text("Слой препятствий 50–180 см над полом").font(.caption).foregroundColor(.secondary)
+        }
+    }
+}
+
 struct ContentView: View {
+@State private var showResult = true
 @StateObject private var recorder = LidarMagRecorder()
 @State private var selectedItem: PhotosPickerItem?
 @State private var tapMode: MapTapMode = .setStart
@@ -1040,6 +1236,12 @@ Text(recorder.trackingStatus)
 .background(recorder.isTrackingGood ? Color.green.opacity(0.2) : Color.orange.opacity(0.2))
 .foregroundColor(recorder.isTrackingGood ? .green : .orange)
 .cornerRadius(8)
+if recorder.buildMap && recorder.livePlan != nil && !recorder.isRecording && !recorder.savingMap {
+Button(showResult ? "Показать исходный план" : "Показать результат") { showResult.toggle() }
+}
+if recorder.buildMap && (recorder.isRecording || recorder.savingMap || (showResult && recorder.livePlan != nil)) {
+LivePlanView(recorder: recorder)
+} else {
 if recorder.floorplanImage != nil && !recorder.isRecording {
 Picker("Режим клика", selection: $tapMode) {
 Text("1. Ткнуть СТАРТ").tag(MapTapMode.setStart)
@@ -1055,6 +1257,8 @@ FloorplanCanvasView(recorder: recorder, tapMode: $tapMode)
 RoundedRectangle(cornerRadius: 12)
 .stroke(Color.gray.opacity(0.3), lineWidth: 1)
 )
+}
+if !recorder.isRecording && !recorder.savingMap {
 HStack {
 PhotosPicker(selection: $selectedItem, matching: .images) {
 Label("Загрузить план", systemImage: "photo")
@@ -1069,6 +1273,7 @@ Task {
 if let data = try? await newItem?.loadTransferable(type: Data.self),
 let uiImage = UIImage(data: data) {
 await MainActor.run {
+showResult = false
 recorder.floorplanImage = uiImage
 tapMode = .setStart
 }
@@ -1124,6 +1329,7 @@ Text("Плоскостей найдено: \(recorder.planesCount)")
 .font(.caption2)
 .foregroundColor(.secondary)
 }
+}
 HStack {
 Text(recorder.currentPos)
 .font(.system(.subheadline, design: .monospaced)).bold()
@@ -1134,6 +1340,7 @@ Text("Строк: \(recorder.pointsCount)")
 }
 Button(action: {
 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+showResult = true
 recorder.isRecording ? recorder.stop() : recorder.start()
 }) {
 Text(recorder.isRecording ? "ОСТАНОВИТЬ И СОХРАНИТЬ" : "НАЧАТЬ ЗАПИСЬ")
@@ -1151,7 +1358,7 @@ Text(recorder.mapStatus)
 .font(.caption)
 .foregroundColor(.secondary)
 }
-if !recorder.exportURLs.isEmpty, !recorder.isRecording {
+if !recorder.exportURLs.isEmpty, !recorder.isRecording, !recorder.savingMap {
 ShareLink(items: recorder.exportURLs) {
 Text(recorder.exportURLs.count > 1 ? "Экспортировать файлы на ПК (\(recorder.exportURLs.count))" : "Экспортировать CSV на ПК")
 }
