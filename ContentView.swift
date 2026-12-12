@@ -1,3 +1,4 @@
+import QuickLook
 import SwiftUI
 import ARKit
 import RealityKit
@@ -28,6 +29,25 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
 
     // Режим построения карты препятствий из сетки LiDAR
     @Published var buildMap = true
+    @Published var showRoute = false
+    private var lastPlanPoint = 0.0
+
+    func clearPreview() { livePlan = nil }
+    func selectMode(plan: Bool, automatic: Bool = false) {
+        guard !isRecording && !savingMap else { return }
+        generation += 1
+        buildMap = plan
+        appendMode = automatic && hasSiteMap
+        showRoute = !plan && appendMode
+        livePlan = nil
+        pathPoints = []
+        cameraAngle = nil
+        mapStatus = ""
+        currentPos = "estX: 0 | estY: 0"
+        pointsCount = 0
+        planesCount = 0
+        startPreview()
+    }
     @Published var mapStatus = ""
     // Режим «дорисовать существующую карту» (ARWorldMap сайта)
     @Published var appendMode = false
@@ -62,7 +82,10 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         didSet {
             if oldValue != siteName {
                 livePlan = nil
+                showRoute = false
+                let reset = appendMode
                 appendMode = false
+                if reset { startPreview() }
                 refreshSiteMap()
             }
         }
@@ -72,6 +95,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
     @Published var floorplanImage: UIImage?
     @Published var pathPoints: [CGPoint] = []
     
+    private var activeRoute: Int?
     private var logLines: [String] = []
     private var latestPose: (x: Double, y: Double, z: Double) = (0, 0, 0)
     private var rawMag: (x: Double, y: Double, z: Double) = (0, 0, 0)
@@ -102,11 +126,13 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 config.sceneReconstruction = .mesh
             }
             config.planeDetection = [.horizontal, .vertical]
-            // Дорисовка: ARKit узнаёт место по сохранённой карте и продолжает в той же системе координат
-            if appendMode {
+        }
+        // Дорисовка: ARKit узнаёт место по сохранённой карте и продолжает в той же системе координат
+        if appendMode {
                 isTrackingGood = false
                 guard let data = try? Data(contentsOf: siteFile("worldmap")),
                       let map = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: data) else {
+                    showRoute = false
                     appendMode = false
                     mapStatus = "Не удалось загрузить карту ARKit"
                     return
@@ -116,8 +142,19 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 startEstX = d.double(forKey: siteName + ".sx")
                 startEstY = d.double(forKey: siteName + ".sy")
                 mapRotationDeg = d.double(forKey: siteName + ".rot")
-            }
+                if !buildMap {
+                    guard let image = UIImage(contentsOfFile: siteFile("plan.png").path) else {
+                        mapStatus = "Не удалось открыть PNG"
+                        showRoute = false
+                        appendMode = false
+                        return
+                    }
+                    let origin = CGPoint(x: d.double(forKey: siteName + ".ox"),
+                                         y: d.double(forKey: siteName + ".oy"))
+                    livePlan = PlanPreview(image: image, origin: origin, estimatedFloor: false)
+                }
         }
+        trackingStatus = appendMode ? "Наведите камеру на знакомое место" : "Инициализация камеры"
         arSession.run(config, options: [.resetTracking, .removeExistingAnchors])
     }
 
@@ -127,8 +164,10 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
     }
 
     func start() {
-        locationManager.requestWhenInUseAuthorization()
-        locationManager.startUpdatingHeading()
+        if !buildMap {
+            locationManager.requestWhenInUseAuthorization()
+            locationManager.startUpdatingHeading()
+        }
         
         let deviceModel = getDeviceIdentifier()
         let header = "Timestamp,accelX(g),accelY(g),accelZ(g),accelUserX(g),accelUserY(g),accelUserZ(g),gyroX(rad/s),gyroY(rad/s),gyroZ(rad/s),Roll(rads),Pitch(rads),Yaw(rads),TrueMagHeadingº,MagHeadingº,calMagX(µT),calMagY(µT),calMagZ(µT),rawMagX(µT),rawMagY(µT),rawMagZ(µT),qX,qY,qZ,qW,estX,estY,Pressure(kPa), relative Alt(m),(Device: \(deviceModel)) (Site: \(siteName))"
@@ -140,7 +179,8 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         mapStatus = ""
         generation += 1
         nextPreview = 0
-        livePlan = nil
+        if buildMap { livePlan = nil }
+        lastPlanPoint = 0
         cameraAngle = nil
         lock.lock()
         cameraHeights = []
@@ -152,10 +192,18 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         let cosA = cos(angleRad)
         let sinA = sin(angleRad)
         
-        pathPoints = [CGPoint(x: offsetX, y: offsetY)]
+        pathPoints = appendMode || buildMap ? [] : [CGPoint(x: offsetX, y: offsetY)]
         
         // Перезапуск ARKit + LiDAR с нуля в точке старта (в режиме дорисовки сессия уже привязана к карте)
-        if !(appendMode && buildMap) { startPreview() }
+        if !appendMode { startPreview() }
+        if buildMap {
+            isRecording = true
+            return
+        }
+        let sessionToken = generation
+        lock.lock()
+        activeRoute = sessionToken
+        lock.unlock()
         
         motionQueue.maxConcurrentOperationCount = 1
         
@@ -233,19 +281,17 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                                   q.x, q.y, q.z, q.w,
                                   estX, estY)
                 
+                self.lock.lock()
+                guard self.activeRoute == sessionToken else { self.lock.unlock(); return }
                 self.logLines.append(line)
                 let count = self.logLines.count - 1
 
-                // Высота камеры (для оценки уровня пола, если LiDAR не распознал пол)
-                if count % 10 == 0 {
-                    self.lock.lock()
-                    self.cameraHeights.append(pos.y)
-                    self.lock.unlock()
-                }
-                
+                self.lock.unlock()
+
                 // Обновляем интерфейс и рисуем линию 10 раз в секунду
                 if count % 5 == 0 {
                     DispatchQueue.main.async {
+                        guard self.generation == sessionToken else { return }
                         self.pointsCount = count
                         self.currentPos = "estX: \(estX) | estY: \(estY)"
                         self.pathPoints.append(CGPoint(x: estXDouble, y: estYDouble))
@@ -263,9 +309,15 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         motionManager.stopMagnetometerUpdates()
         locationManager.stopUpdatingHeading()
         trackingStatus = "Запись остановлена"
-        saveToFile()
         if buildMap {
+            lastBaseName = uniqueBase()
             buildObstacleMap()
+        } else {
+            lock.lock()
+            activeRoute = nil
+            pointsCount = max(0,logLines.count-1)
+            lock.unlock()
+            saveToFile()
         }
     }
 
@@ -286,11 +338,20 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         lock.unlock()
         frameCounter += 1
         // ARSession вызывает делегат на главной очереди. В обработку не передаём ARFrame.
-        if buildMap && isRecording && frameCounter % 6 == 0 {
+        if isRecording && frame.timestamp - lastPlanPoint >= 0.095 {
+            lastPlanPoint = frame.timestamp
+            let angle = mapRotationDeg * .pi/180
+            if buildMap, case .normal = frame.camera.trackingState {
+                let px = startEstX + (x*cos(angle)-z*sin(angle))*metersToInches
+                let py = startEstY + (x*sin(angle)+z*cos(angle))*metersToInches
+                pathPoints.append(CGPoint(x:px,y:py))
+                cameraHeights.append(y)
+                currentPos = "X \(Int(px.rounded()))  Y \(Int(py.rounded()))"
+            }
             let forward = frame.camera.transform.columns.2
             let dx = -Double(forward.x), dy = -Double(forward.z)
             cameraAngle = hypot(dx,dy) > 0.15 ? atan2(dy,dx) + mapRotationDeg * .pi/180 : nil
-            if !rendering && frame.timestamp >= nextPreview {
+            if buildMap && !rendering && frame.timestamp >= nextPreview {
                 nextPreview = frame.timestamp + 0.85
                 buildObstacleMap(preview: true)
             }
@@ -339,9 +400,14 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
+    private func uniqueBase() -> String {
+        let site = siteName.replacingOccurrences(of: "/", with: "-")
+        return "ALB_\(site)_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(6))"
+    }
+
     private func saveToFile() {
         let csvString = logLines.joined(separator: "\n")
-        let baseName = "ALB_\(Int(Date().timeIntervalSince1970))"
+        let baseName = uniqueBase()
         lastBaseName = baseName
         let url = docsDir().appendingPathComponent(baseName + ".csv")
         do {
@@ -351,12 +417,13 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 self.exportURLs.insert(url, at: 0)
             }
         } catch {
+            mapStatus = "Не удалось сохранить CSV"
             print("Ошибка сохранения: \(error.localizedDescription)")
         }
     }
 
     // MARK: - Чистая карта (PNG) из сетки и плоскостей LiDAR
-    // Белое — проход, чёрное — стены/стеллажи/неизвестно. 1 px = 1 дюйм, координаты как у estX/estY.
+    // Белое — проход, светло-серое — неизвестно, графит — стены. 1 px = 1 дюйм, координаты как у estX/estY.
 
     private static func faceIndices(_ fs: ARGeometryElement, _ f: Int) -> (Int, Int, Int) {
         let base = fs.buffer.contents()
@@ -691,7 +758,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         lock.lock()
         let camH = cameraHeights
         lock.unlock()
-        let track = Array(pathPoints.dropFirst(appendMode ? 1 : 0))
+        let track = pathPoints
         let planSize = floorplanImage?.size
         let dir = docsDir()
         let append = appendMode
@@ -882,21 +949,15 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             let rp = out.data!.assumingMemoryBound(to: UInt8.self)
             for y in 0..<H {
                 let fr = fp + y * free.bytesPerRow, rr = rp + y * out.bytesPerRow
-                for x in 0..<W { rr[x] = fr[x] > 127 || rr[x] > 127 ? 255 : 0 }
+                for x in 0..<W { rr[x] = fr[x] > 127 || rr[x] > 244 ? 255 : (rr[x] >= 200 ? 0 : rr[x]) }
             }
             // Заполняем только небольшие дыры до нанесения подтверждённых препятствий.
             LidarMagRecorder.regions(out, value: 0, removeBelow: 0.03*k*k)
-            out.setFillColor(gray:0,alpha:1)
-            if preview {
-                for y in 0..<H {
-                    let row = rp + y*out.bytesPerRow
-                    for x in 0..<W where row[x] == 0 { row[x] = 158 }
-                }
-            }
+            out.setFillColor(gray:0.48,alpha:1)
             LidarMagRecorder.furniture(obs, into: out, axis: axis, scale:k)
             out.saveGState()
             out.translateBy(x:-ox,y:-oy)
-            out.setStrokeColor(gray:0,alpha:1)
+            out.setStrokeColor(gray:0.10,alpha:1)
             directions.drawWalls(out, axis:axis, scale:k)
             out.restoreGState()
             let cp = corridor.data!.assumingMemoryBound(to: UInt8.self)
@@ -905,6 +966,11 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 for x in 0..<W where cr[x] > 127 { rr[x] = 255 }
             }
             LidarMagRecorder.regions(out, value: 255, removeBelow: 0.2*k*k)
+            // После очистки маски неизвестные зоны отделяем от стен и стеллажей.
+            for y in 0..<H {
+                let row = rp + y*out.bytesPerRow
+                for x in 0..<W where row[x] == 0 { row[x] = 222 }
+            }
             if let cg = out.makeImage() {
                 let plan = PlanPreview(image: UIImage(cgImage: cg), origin: CGPoint(x: ox,y: oy),
                                        estimatedFloor: estimated)
@@ -916,7 +982,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             var saved: [URL] = []
             if let cg = out.makeImage(), let data = UIImage(cgImage: cg).pngData() {
                 let url = dir.appendingPathComponent(baseName + "_plan.png")
-                if (try? data.write(to: url)) != nil { saved.append(url) }
+                if (try? data.write(to: url, options: .atomic)) != nil { saved.append(url) }
                 if (try? data.write(to: stagedPlan, options: .atomic)) != nil {
                     let width = W, height = H, originX = ox, originY = oy
                     DispatchQueue.main.async { canvas = (width,height,originX,originY) }
@@ -1159,7 +1225,17 @@ private struct LivePlanView: View {
                     let rect = CGRect(x: center.x-focus.x*scale, y: center.y-focus.y*scale,
                                       width: image.size.width*scale, height: image.size.height*scale)
                     context.draw(Image(uiImage: image).interpolation(.none), in: rect)
-                    if recorder.isRecording {
+                    if recorder.showRoute && recorder.pathPoints.count > 1 {
+                        var line = Path()
+                        for (index,p) in recorder.pathPoints.enumerated() {
+                            let q = CGPoint(x: rect.minX+(p.x-origin.x)*scale,
+                                            y: rect.minY+(p.y-origin.y)*scale)
+                            if index == 0 { line.move(to:q) } else { line.addLine(to:q) }
+                        }
+                        context.stroke(line, with:.color(.white),lineWidth:5)
+                        context.stroke(line, with:.color(.blue),lineWidth:3)
+                    }
+                    if recorder.isRecording && !recorder.pathPoints.isEmpty {
                         let x = rect.minX + (point.x-origin.x)*scale
                         let y = rect.minY + (point.y-origin.y)*scale
                         if let angle = recorder.cameraAngle {
@@ -1185,12 +1261,19 @@ private struct LivePlanView: View {
                     }
                 }
                 .frame(height: 300)
-                .background(Color(white: 0.62))
+                .background(Color(white: 0.87))
                 .clipShape(RoundedRectangle(cornerRadius: 12))
-                if recorder.isRecording {
-                    Text("Белое — проход · Чёрное — препятствия · Серое — не изучено")
-                        .font(.caption2)
-                }
+                HStack(spacing: 10) {
+                    ForEach(["Стены", "Мебель", "Не снято", "Проход"], id: \.self) { label in
+                        HStack(spacing: 4) {
+                            RoundedRectangle(cornerRadius: 3)
+                                .fill(Color(white: label == "Стены" ? 0.10 : label == "Мебель" ? 0.48 : label == "Проход" ? 1 : 0.87))
+                                .frame(width: 12,height: 12)
+                                .overlay(RoundedRectangle(cornerRadius: 3).stroke(.gray.opacity(0.5)))
+                            Text(label)
+                        }
+                    }
+                }.font(.caption2)
                 if plan.estimatedFloor {
                     Text("Высота пола приблизительная. Покажите пол камере.")
                         .font(.caption).foregroundColor(.orange)
@@ -1199,180 +1282,236 @@ private struct LivePlanView: View {
                 ProgressView("Покажите пол и стены")
                     .frame(maxWidth: .infinity, minHeight: 300)
             }
-            Text("Слой препятствий 50–180 см над полом").font(.caption).foregroundColor(.secondary)
+            Text(recorder.buildMap ? "Слой препятствий 50–180 см над полом" : "Синяя линия — маршрут · План защищён от изменений").font(.caption).foregroundColor(.secondary)
+        }
+    }
+}
+
+private struct FileHistory: View {
+    let plans: Bool
+    let use: (URL) -> Void
+    @State private var files: [URL] = []
+    @State private var preview: URL?
+    @State private var error = ""
+    @Environment(\.scenePhase) private var phase
+
+    private func reload() {
+        do {
+            let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let all = try FileManager.default.contentsOfDirectory(at: folder,
+                includingPropertiesForKeys: [.contentModificationDateKey,.fileSizeKey], options: .skipsHiddenFiles)
+            files = all.filter { $0.pathExtension.lowercased() == (plans ? "png" : "csv") }
+                .sorted { date($0) > date($1) }
+            error = ""
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func date(_ url: URL) -> Date {
+        (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if files.isEmpty {
+                    Text(error.isEmpty ? (plans ? "Здесь появятся планы PNG" : "Здесь появятся записи CSV") : error)
+                        .foregroundColor(.secondary)
+                }
+                ForEach(files,id: \.self) { url in
+                    let current = url.lastPathComponent.hasPrefix("site_") && url.lastPathComponent.hasSuffix(".plan.png")
+                    let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    VStack(alignment: .leading,spacing: 10) {
+                        HStack {
+                            Button { preview = url } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: plans ? "map.fill" : "waveform.path.ecg")
+                                        .font(.title3).foregroundColor(.teal)
+                                    VStack(alignment: .leading,spacing: 4) {
+                                        Text(url.lastPathComponent).font(.subheadline.bold()).foregroundColor(.primary)
+                                        Text(date(url).formatted(date:.abbreviated,time:.standard))
+                                        Text(ByteCountFormatter.string(fromByteCount:Int64(bytes), countStyle:.file))
+                                    }.font(.caption).foregroundColor(.secondary)
+                                }
+                            }
+                            Spacer()
+                            ShareLink(item:url) { Image(systemName:"square.and.arrow.up") }
+                        }
+                        if plans {
+                            Button(current ? "Маршрут по карте объекта" : "Выбрать для маршрута вручную") { use(url) }
+                                .font(.subheadline.weight(.medium))
+                        }
+                    }.buttonStyle(.borderless).padding(.vertical,6)
+                }
+            }
+            .navigationTitle(plans ? "Планы" : "Записи")
+            .quickLookPreview($preview)
+            .onAppear { reload() }
+            .onChange(of: phase) { if $0 == .active { reload() } }
+            .refreshable { reload() }
         }
     }
 }
 
 struct ContentView: View {
-@State private var showResult = true
-@StateObject private var recorder = LidarMagRecorder()
-@State private var selectedItem: PhotosPickerItem?
-@State private var tapMode: MapTapMode = .setStart
-var body: some View {
-ScrollView {
-VStack(spacing: 10) {
-ZStack(alignment: .topTrailing) {
-ARCameraPreviewView(session: recorder.arSession, showMesh: recorder.showLidarMesh)
-.frame(height: 140)
-.cornerRadius(12)
-.overlay(
-RoundedRectangle(cornerRadius: 12)
-.stroke(recorder.isTrackingGood ? Color.green : Color.orange, lineWidth: 2)
-)
-Button(action: { recorder.showLidarMesh.toggle() }) {
-Text(recorder.showLidarMesh ? "Сетка LiDAR: ВКЛ" : "Сетка LiDAR: ВЫКЛ")
-.font(.caption2).bold()
-.padding(.horizontal, 8).padding(.vertical, 4)
-.background(Color.black.opacity(0.65))
-.foregroundColor(.white)
-.cornerRadius(8)
-}
-.padding(6)
-}
-Text(recorder.trackingStatus)
-.font(.caption).bold()
-.padding(.horizontal, 10).padding(.vertical, 4)
-.background(recorder.isTrackingGood ? Color.green.opacity(0.2) : Color.orange.opacity(0.2))
-.foregroundColor(recorder.isTrackingGood ? .green : .orange)
-.cornerRadius(8)
-if recorder.buildMap && recorder.livePlan != nil && !recorder.isRecording && !recorder.savingMap {
-Button(showResult ? "Показать исходный план" : "Показать результат") { showResult.toggle() }
-}
-if recorder.buildMap && (recorder.isRecording || recorder.savingMap || (showResult && recorder.livePlan != nil)) {
-LivePlanView(recorder: recorder)
-} else {
-if recorder.floorplanImage != nil && !recorder.isRecording {
-Picker("Режим клика", selection: $tapMode) {
-Text("1. Ткнуть СТАРТ").tag(MapTapMode.setStart)
-Text("2. Ткнуть НАПРАВЛЕНИЕ").tag(MapTapMode.setDirection)
-}
-.pickerStyle(.segmented)
-}
-FloorplanCanvasView(recorder: recorder, tapMode: $tapMode)
-.frame(height: 250)
-.background(Color.black.opacity(0.03))
-.cornerRadius(12)
-.overlay(
-RoundedRectangle(cornerRadius: 12)
-.stroke(Color.gray.opacity(0.3), lineWidth: 1)
-)
-}
-if !recorder.isRecording && !recorder.savingMap {
-HStack {
-PhotosPicker(selection: $selectedItem, matching: .images) {
-Label("Загрузить план", systemImage: "photo")
-.font(.caption).bold()
-.padding(.horizontal, 10).padding(.vertical, 6)
-.background(Color.blue.opacity(0.15))
-.cornerRadius(8)
-}
-.disabled(recorder.isRecording || recorder.savingMap)
-.onChange(of: selectedItem) { newItem in
-Task {
-if let data = try? await newItem?.loadTransferable(type: Data.self),
-let uiImage = UIImage(data: data) {
-await MainActor.run {
-showResult = false
-recorder.floorplanImage = uiImage
-tapMode = .setStart
-}
-}
-}
-}
-Spacer()
-Text("Угол: \(Int(recorder.mapRotationDeg))°")
-.font(.caption).monospacedDigit()
-Slider(value: $recorder.mapRotationDeg, in: 0...359, step: 1)
-.frame(width: 125)
-.disabled(recorder.isRecording || recorder.savingMap)
-}
-HStack(spacing: 8) {
-VStack(alignment: .leading) {
-Text("Start X (px)").font(.caption2).foregroundColor(.secondary)
-TextField("0", value: $recorder.startEstX, format: .number)
-.keyboardType(.numbersAndPunctuation)
-.textFieldStyle(RoundedBorderTextFieldStyle())
-}
-VStack(alignment: .leading) {
-Text("Start Y (px)").font(.caption2).foregroundColor(.secondary)
-TextField("0", value: $recorder.startEstY, format: .number)
-.keyboardType(.numbersAndPunctuation)
-.textFieldStyle(RoundedBorderTextFieldStyle())
-}
-VStack(alignment: .leading) {
-Text("Site").font(.caption2).foregroundColor(.secondary)
-TextField("Site", text: $recorder.siteName)
-.textFieldStyle(RoundedBorderTextFieldStyle())
-}
-}
-.disabled(recorder.isRecording || recorder.savingMap)
-Toggle(isOn: $recorder.buildMap) {
-Text("Строить карту препятствий (LiDAR)")
-.font(.caption).bold()
-}
-.disabled(recorder.isRecording || recorder.savingMap)
-.onChange(of: recorder.buildMap) { _ in
-if !recorder.buildMap { recorder.appendMode = false }
-recorder.startPreview()
-}
-if recorder.buildMap {
-Toggle(isOn: $recorder.appendMode) {
-Text(recorder.hasSiteMap ? "Дорисовать карту «\(recorder.siteName)»" : "Дорисовать: карты «\(recorder.siteName)» ещё нет")
-.font(.caption).bold()
-}
-.disabled(recorder.isRecording || recorder.savingMap || !recorder.hasSiteMap)
-.onChange(of: recorder.appendMode) { _ in
-recorder.startPreview()
-}
-Text("Плоскостей найдено: \(recorder.planesCount)")
-.font(.caption2)
-.foregroundColor(.secondary)
-}
-}
-HStack {
-Text(recorder.currentPos)
-.font(.system(.subheadline, design: .monospaced)).bold()
-Spacer()
-Text("Строк: \(recorder.pointsCount)")
-.font(.caption)
-.foregroundColor(.secondary)
-}
-Button(action: {
-UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-showResult = true
-recorder.isRecording ? recorder.stop() : recorder.start()
-}) {
-Text(recorder.isRecording ? "ОСТАНОВИТЬ И СОХРАНИТЬ" : "НАЧАТЬ ЗАПИСЬ")
-.bold()
-.frame(maxWidth: .infinity)
-.padding(.vertical, 12)
-.background(recorder.isRecording ? Color.red : Color.blue)
-.foregroundColor(.white)
-.cornerRadius(12)
-}
-// В режиме дорисовки начинать только после того, как ARKit узнал место
-.disabled(recorder.savingMap || (!recorder.isRecording && recorder.appendMode && !recorder.isTrackingGood))
-if !recorder.mapStatus.isEmpty {
-Text(recorder.mapStatus)
-.font(.caption)
-.foregroundColor(.secondary)
-}
-if !recorder.exportURLs.isEmpty, !recorder.isRecording, !recorder.savingMap {
-ShareLink(items: recorder.exportURLs) {
-Text(recorder.exportURLs.count > 1 ? "Экспортировать файлы на ПК (\(recorder.exportURLs.count))" : "Экспортировать CSV на ПК")
-}
-.padding(.vertical, 10)
-.frame(maxWidth: .infinity)
-.background(Color.green.opacity(0.15))
-.cornerRadius(10)
-}
-}
-.padding()
-}
-.onAppear {
-UIApplication.shared.isIdleTimerDisabled = true
-recorder.startPreview()
-}
-}
+    @StateObject private var recorder = LidarMagRecorder()
+    @State private var selectedItem: PhotosPickerItem?
+    @State private var tapMode: MapTapMode = .setStart
+    @State private var tab = 0
+    @FocusState private var editing: Bool
+    private var busy: Bool { recorder.isRecording || recorder.savingMap }
+
+    private func usePlan(_ url: URL) {
+        guard !busy, let image = UIImage(contentsOfFile:url.path) else { return }
+        let name = url.lastPathComponent
+        let current = name.hasPrefix("site_") && name.hasSuffix(".plan.png")
+        if current { recorder.siteName = String(name.dropFirst(5).dropLast(9)) }
+        recorder.floorplanImage = nil
+        recorder.selectMode(plan:false, automatic:current)
+        if !recorder.appendMode {
+            recorder.floorplanImage = image
+            recorder.startEstX = 0
+            recorder.startEstY = 0
+            recorder.mapRotationDeg = 0
+            tapMode = .setStart
+        }
+        tab = 0
+    }
+
+    var body: some View {
+        TabView(selection: Binding(get:{tab},set:{ if !busy { tab = $0 } })) {
+            scanner.tabItem { Label("Сканер",systemImage:"viewfinder") }.tag(0)
+            FileHistory(plans:true,use:usePlan)
+                .tabItem { Label("Планы",systemImage:"map") }.tag(1)
+            FileHistory(plans:false,use:usePlan)
+                .tabItem { Label("Записи",systemImage:"waveform") }.tag(2)
+        }
+        .tint(.teal)
+        .onChange(of:tab) { value in
+            if value != 0 { recorder.arSession.pause() }
+        }
+    }
+
+    private var scanner: some View {
+        ScrollView {
+            VStack(spacing:14) {
+                Picker("Режим",selection:Binding(get:{recorder.buildMap},set:{ value in
+                    recorder.floorplanImage = nil
+                    recorder.selectMode(plan:value,automatic:!value)
+                    tapMode = .setStart
+                })) {
+                    Text("План · LiDAR").tag(true)
+                    Text("Маршрут · CSV").tag(false)
+                }.pickerStyle(.segmented).disabled(busy)
+                if !busy {
+                    HStack {
+                        Label("Объект",systemImage:"building.2")
+                        TextField("Название",text:$recorder.siteName)
+                            .textFieldStyle(.roundedBorder).focused($editing)
+                            .autocorrectionDisabled().textInputAutocapitalization(.never)
+                    }
+                    if recorder.hasSiteMap {
+                        Toggle(recorder.buildMap ? "Дорисовать текущий план" : "Привязать к карте объекта",
+                               isOn:Binding(get:{recorder.appendMode},set:{ enabled in
+                                   recorder.selectMode(plan:recorder.buildMap,automatic:enabled)
+                               }))
+                    }
+                }
+                ZStack(alignment:.topTrailing) {
+                    ARCameraPreviewView(session:recorder.arSession,showMesh:recorder.buildMap && recorder.showLidarMesh)
+                        .frame(height:busy ? 105 : 145).cornerRadius(16)
+                    if recorder.buildMap {
+                        Button { recorder.showLidarMesh.toggle() } label: {
+                            Label("Сетка",systemImage:recorder.showLidarMesh ? "eye" : "eye.slash")
+                                .font(.caption.bold()).padding(9).background(.black.opacity(0.62),in:Capsule())
+                                .foregroundColor(.white)
+                        }.padding(8)
+                    }
+                }
+                Label(recorder.trackingStatus,systemImage:recorder.isTrackingGood ? "checkmark.circle.fill" : "viewfinder")
+                    .font(.caption.bold()).foregroundColor(recorder.isTrackingGood ? .teal : .orange)
+                if recorder.showRoute || (recorder.buildMap && (busy || recorder.livePlan != nil)) {
+                    LivePlanView(recorder:recorder)
+                } else if recorder.floorplanImage != nil {
+                    if !busy {
+                        Picker("Разметка",selection:$tapMode) {
+                            Text("1 · Старт").tag(MapTapMode.setStart)
+                            Text("2 · Направление").tag(MapTapMode.setDirection)
+                        }.pickerStyle(.segmented)
+                    }
+                    FloorplanCanvasView(recorder:recorder,tapMode:$tapMode).frame(height:280)
+                } else {
+                    Text(recorder.buildMap ? "Снимите стены, пол и стеллажи. План появится во время сканирования." :
+                            "Выберите подложку во вкладке «Планы» или запишите маршрут без неё.")
+                        .font(.subheadline).foregroundColor(.secondary).frame(maxWidth:.infinity,alignment:.leading)
+                }
+                if !busy && !recorder.appendMode { manualSettings }
+                if busy || recorder.pointsCount > 0 {
+                    HStack {
+                        Text(recorder.currentPos)
+                        Spacer()
+                        Text(recorder.buildMap ? "Плоскости · \(recorder.planesCount)" : "Строки · \(recorder.pointsCount)")
+                    }.font(.caption.monospacedDigit())
+                }
+                if !recorder.mapStatus.isEmpty { Text(recorder.mapStatus).font(.caption) }
+                if !busy, let file = recorder.exportURLs.first {
+                    ShareLink(item:file) {
+                        Label("Поделиться " + file.pathExtension.uppercased(),systemImage:"square.and.arrow.up")
+                    }.buttonStyle(.bordered)
+                }
+            }.padding()
+        }
+        .scrollDismissesKeyboard(.immediately)
+        .safeAreaInset(edge:.bottom) { actionBar }
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+            if !busy { recorder.startPreview() }
+        }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+    }
+
+    private var manualSettings: some View {
+        DisclosureGroup("Подложка и координаты") {
+            PhotosPicker(selection:$selectedItem,matching:.images) {
+                Label("Загрузить план",systemImage:"photo")
+            }.onChange(of:selectedItem) { item in
+                Task {
+                    if let data = try? await item?.loadTransferable(type:Data.self),
+                       let image = UIImage(data:data), !busy && !recorder.appendMode {
+                        recorder.floorplanImage = image
+                        recorder.clearPreview()
+                        tapMode = .setStart
+                    }
+                }
+            }
+            HStack {
+                Text("X")
+                TextField("0",value:$recorder.startEstX,format:.number)
+                Text("Y")
+                TextField("0",value:$recorder.startEstY,format:.number)
+            }.keyboardType(.numbersAndPunctuation).textFieldStyle(.roundedBorder)
+            HStack {
+                Text("Угол \(Int(recorder.mapRotationDeg))°")
+                Slider(value:$recorder.mapRotationDeg,in:0...359,step:1)
+            }
+        }.padding().background(.thinMaterial,in:RoundedRectangle(cornerRadius:16))
+    }
+
+    private var actionBar: some View {
+        Button {
+            editing = false
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)
+            recorder.isRecording ? recorder.stop() : recorder.start()
+        } label: {
+            HStack {
+                if recorder.savingMap { ProgressView() }
+                else { Image(systemName:recorder.isRecording ? "stop.fill" : "record.circle") }
+                Text(recorder.savingMap ? "Сохраняю план…" : recorder.isRecording ? "Остановить и сохранить" :
+                        recorder.buildMap ? "Сканировать план" : "Записать маршрут")
+            }.font(.headline).frame(maxWidth:.infinity).padding(.vertical,8)
+        }
+        .buttonStyle(.borderedProminent).tint(recorder.isRecording ? .red : .teal)
+        .disabled(recorder.savingMap || (!recorder.isRecording && ((recorder.appendMode && !recorder.isTrackingGood) ||
+            recorder.siteName.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || recorder.siteName.contains("/"))))
+        .padding(.horizontal).padding(.vertical,8).background(.regularMaterial)
+    }
 }

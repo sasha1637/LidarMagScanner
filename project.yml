@@ -10,6 +10,8 @@ targets:
     info:
       path: Info.plist
       properties:
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         NSCameraUsageDescription: "Для трекинга ARKit и LiDAR"
         NSLocationWhenInUseUsageDescription: "Для получения курса магнитометра"
         UILaunchScreen: {}
