@@ -1,7 +1,6 @@
 import QuickLook
 import SwiftUI
 import ARKit
-import RealityKit
 import CoreMotion
 import CoreLocation
 import PhotosUI
@@ -18,7 +17,25 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
     private let metersToInches = 39.37007874
     
     @Published var isRecording = false
-    @Published var showLidarMesh = true
+    @Published private(set) var paused = false
+    @Published private(set) var position: CGPoint?
+    @Published private(set) var aligned = false
+    private var survey = Survey()
+    private var breaks = Set<Int>()
+    private var gap = true
+
+    func togglePause() {
+        guard isRecording && buildMap else { return }
+        gap = true
+        if paused {
+            guard let config = arSession.configuration else { return }
+            isTrackingGood = false
+            arSession.run(config)
+        } else {
+            arSession.pause()
+        }
+        paused.toggle()
+    }
     @Published var pointsCount = 0
     @Published var currentPos = "estX: 0 | estY: 0"
     @Published var trackingStatus = "Ожидание запуска..."
@@ -41,6 +58,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         showRoute = !plan && appendMode
         livePlan = nil
         pathPoints = []
+        position = nil
         cameraAngle = nil
         mapStatus = ""
         currentPos = "estX: 0 | estY: 0"
@@ -178,6 +196,12 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         exportURLs = []
         mapStatus = ""
         generation += 1
+        survey = Survey()
+        position = nil
+        aligned = false
+        paused = false
+        gap = true
+        breaks.removeAll()
         nextPreview = 0
         if buildMap { livePlan = nil }
         lastPlanPoint = 0
@@ -305,6 +329,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
     func stop() {
         generation += 1
         isRecording = false
+        paused = false
         motionManager.stopDeviceMotionUpdates()
         motionManager.stopMagnetometerUpdates()
         locationManager.stopUpdatingHeading()
@@ -338,21 +363,32 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         lock.unlock()
         frameCounter += 1
         // ARSession вызывает делегат на главной очереди. В обработку не передаём ARFrame.
-        if isRecording && frame.timestamp - lastPlanPoint >= 0.095 {
+        if isRecording && !paused && frame.timestamp - lastPlanPoint >= 0.049 {
+            if frame.timestamp - lastPlanPoint > 0.35 { gap = true }
             lastPlanPoint = frame.timestamp
             let angle = mapRotationDeg * .pi/180
-            if buildMap, case .normal = frame.camera.trackingState {
+            guard case .normal = frame.camera.trackingState else { gap = true; return }
+            if buildMap {
                 let px = startEstX + (x*cos(angle)-z*sin(angle))*metersToInches
                 let py = startEstY + (x*sin(angle)+z*cos(angle))*metersToInches
-                pathPoints.append(CGPoint(x:px,y:py))
+                let point = CGPoint(x:px,y:py)
+                position = point
+                if let last = pathPoints.last, hypot(last.x-point.x,last.y-point.y) > 12 { gap = true }
+                if gap { breaks.insert(pathPoints.count); gap = false }
+                pathPoints.append(point)
                 cameraHeights.append(y)
                 currentPos = "X \(Int(px.rounded()))  Y \(Int(py.rounded()))"
             }
+            if !buildMap { position = pathPoints.last }
             let forward = frame.camera.transform.columns.2
             let dx = -Double(forward.x), dy = -Double(forward.z)
-            cameraAngle = hypot(dx,dy) > 0.15 ? atan2(dy,dx) + mapRotationDeg * .pi/180 : nil
+            if hypot(dx,dy) > 0.15 {
+                let heading = atan2(dy,dx) + angle
+                let previous = cameraAngle ?? heading
+                cameraAngle = previous + (heading-previous).remainder(dividingBy: 2 * .pi)
+            } else { cameraAngle = nil }
             if buildMap && !rendering && frame.timestamp >= nextPreview {
-                nextPreview = frame.timestamp + 0.85
+                nextPreview = frame.timestamp + 0.65
                 buildObstacleMap(preview: true)
             }
         }
@@ -689,6 +725,112 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         }
     }
 
+    // Состояние одного обхода. Доступ только с последовательной planQueue.
+    private final class Survey {
+        var floor: Float?
+        var axis: CGFloat?
+        var candidate: CGFloat?
+        var matches = 0
+        var canvas: CGContext?
+        var votes: CGContext?
+        var bounds = CGRect.null
+        var base: PlanPreview?
+
+        func align(_ directions: Directions) -> CGFloat {
+            if let axis = axis { return axis }
+            let a = directions.axis
+            let total = directions.bins.reduce(0,+)
+            var support: CGFloat = 0
+            for i in directions.bins.indices {
+                let delta = (CGFloat(i) * .pi/180 - a).remainder(dividingBy: .pi/2)
+                if abs(delta) <= .pi/18 { support += directions.bins[i] }
+            }
+            guard total >= 120, support > total*0.55 else { return candidate ?? a }
+            if let previous = candidate {
+                let delta = (a-previous).remainder(dividingBy: .pi/2)
+                if abs(delta) < .pi/60 {
+                    matches += 1
+                    candidate = previous + delta/CGFloat(matches)
+                } else { candidate = a; matches = 1 }
+            } else { candidate = a; matches = 1 }
+            if matches >= 3 { axis = candidate }
+            return candidate ?? a
+        }
+
+        static func copy(_ image: CGImage, into ctx: CGContext, at point: CGPoint) {
+            ctx.saveGState()
+            ctx.interpolationQuality = .none
+            ctx.translateBy(x: point.x,y: point.y+CGFloat(image.height))
+            ctx.scaleBy(x:1,y:-1)
+            ctx.draw(image,in:CGRect(x:0,y:0,width:image.width,height:image.height))
+            ctx.restoreGState()
+        }
+
+        func expand(to area: CGRect) {
+            guard !bounds.contains(area) else { return }
+            let next = bounds.union(area.insetBy(dx:-96,dy:-96)).integral
+            guard next.width <= 8000, next.height <= 8000 else { return }
+            func grow(_ old: CGContext?, fill: CGFloat) -> CGContext {
+                let result = LidarMagRecorder.grayContext(Int(next.width),Int(next.height))
+                result.setFillColor(gray:fill,alpha:1)
+                result.fill(CGRect(origin:.zero,size:next.size))
+                if let image = old?.makeImage() {
+                    Survey.copy(image,into:result,at:CGPoint(x:bounds.minX-next.minX,y:bounds.minY-next.minY))
+                }
+                return result
+            }
+            canvas = grow(canvas,fill:222.0/255)
+            votes = grow(votes,fill:0)
+            bounds = next
+        }
+
+        // Неизвестный пиксель не стирает наблюдения. Для замены принятой
+        // категории требуем последовательные совпадения новой категории.
+        static func accept(_ old: UInt8, _ new: UInt8, _ vote: inout UInt8) -> UInt8 {
+            if new == 222 { return old }
+            if old == new || old == 222 { vote = 0; return new }
+            let code: UInt8 = new == 255 ? 16 : (new < 80 ? 32 : 48)
+            vote = vote / 16 == code / 16 ? vote + 1 : code + 1
+            if vote >= code + 3 { vote = 0; return new }
+            return old
+        }
+
+        func merge(_ patch: CGContext, origin: CGPoint, estimated: Bool) -> PlanPreview? {
+            let rect = CGRect(origin:origin,size:CGSize(width:patch.width,height:patch.height))
+            let area = rect.insetBy(dx:48,dy:48)
+            if canvas == nil, let base = base, let image = base.image.cgImage {
+                bounds = CGRect(origin:base.origin,size:base.image.size)
+                canvas = LidarMagRecorder.grayContext(image.width,image.height)
+                votes = LidarMagRecorder.grayContext(image.width,image.height)
+                if let canvas = canvas { Survey.copy(image,into:canvas,at:.zero) }
+                votes?.clear(CGRect(origin:.zero,size:bounds.size))
+            }
+            if base == nil { expand(to:area) }
+            guard let canvas = canvas, let votes = votes else { return nil }
+            let dx = Int((origin.x-bounds.minX).rounded()), dy = Int((origin.y-bounds.minY).rounded())
+            let left = max(48,-dx), right = min(patch.width-48,canvas.width-dx)
+            let top = max(48,-dy), bottom = min(patch.height-48,canvas.height-dy)
+            if left < right && top < bottom {
+                let p = patch.data!.assumingMemoryBound(to:UInt8.self)
+                let c = canvas.data!.assumingMemoryBound(to:UInt8.self)
+                let v = votes.data!.assumingMemoryBound(to:UInt8.self)
+                for y in top..<bottom {
+                    let row = (y+dy)*canvas.bytesPerRow+dx
+                    let vr = (y+dy)*votes.bytesPerRow+dx
+                    for x in left..<right {
+                        c[row+x] = Survey.accept(c[row+x],p[y*patch.bytesPerRow+x],&v[vr+x])
+                    }
+                }
+            }
+            // Снимок не должен делить изменяемую память со следующим обновлением.
+            let snapshot = LidarMagRecorder.grayContext(canvas.width,canvas.height)
+            guard let frame = canvas.makeImage() else { return nil }
+            Survey.copy(frame,into:snapshot,at:.zero)
+            guard let image = snapshot.makeImage() else { return nil }
+            return PlanPreview(image:UIImage(cgImage:image),origin:bounds.origin,estimatedFloor:estimated)
+        }
+    }
+
     private enum Slice {
         static let low: Float = 0.50
         static let high: Float = 1.80
@@ -723,7 +865,12 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
 
     private func buildObstacleMap(preview: Bool = false) {
         guard let frame = arSession.currentFrame else { mapStatus = "Карта: нет данных ARKit"; return }
-        let meshes = frame.anchors.compactMap { $0 as? ARMeshAnchor }
+        let survey = self.survey
+        let camera = frame.camera.transform.columns.3
+        let meshes = frame.anchors.compactMap { $0 as? ARMeshAnchor }.filter { anchor in
+            let t = anchor.transform.columns.3
+            return !preview || hypot(t.x-camera.x,t.z-camera.z) < 10
+        }
         let planes = frame.anchors.compactMap { $0 as? ARPlaneAnchor }
         guard !meshes.isEmpty || !planes.isEmpty else {
             if !preview { mapStatus = "Карта: LiDAR ничего не увидел" }
@@ -759,6 +906,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         let camH = cameraHeights
         lock.unlock()
         let track = pathPoints
+        let breaks = self.breaks
         let planSize = floorplanImage?.size
         let dir = docsDir()
         let append = appendMode
@@ -803,7 +951,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             }
             let floors = planes.filter { $0.alignment == .horizontal && $0.classification == .floor }
             let estimated = floorYs.count < 12 && floors.isEmpty
-            let floorY: Float
+            var floorY: Float
             if floorYs.count >= 12 {
                 floorY = LidarMagRecorder.median(floorYs)
             } else if !floors.isEmpty {
@@ -812,9 +960,27 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 floorY = camH.isEmpty ? -1.35 : Float(LidarMagRecorder.median(camH)) - 1.35
             }
 
+            if let known = survey.floor, preview || estimated {
+                floorY = known
+            } else if !estimated && survey.floor == nil {
+                survey.floor = floorY
+                survey.canvas = nil
+                survey.votes = nil
+                survey.bounds = .null
+            }
+            let uncertain = survey.floor == nil
             // 2. Размер холста: как у плана / как в прошлый раз (дорисовка) / по габаритам
             var ox = 0.0, oy = 0.0, W = 0, H = 0
-            if append, d.integer(forKey: site + ".w") > 0 {
+            if preview {
+                let center = toMap(camera.x,camera.z)
+                W = 512; H = 512
+                ox = Double(center.x.rounded())-256
+                oy = Double(center.y.rounded())-256
+                if append && survey.base == nil, let image = UIImage(contentsOfFile:oldPlanURL.path) {
+                    let origin = CGPoint(x:d.double(forKey:site+".ox"),y:d.double(forKey:site+".oy"))
+                    survey.base = PlanPreview(image:image,origin:origin,estimatedFloor:false)
+                }
+            } else if append, d.integer(forKey: site + ".w") > 0 {
                 W = d.integer(forKey: site + ".w"); H = d.integer(forKey: site + ".h")
                 ox = d.double(forKey: site + ".ox"); oy = d.double(forKey: site + ".oy")
             } else if let s = planSize, s.width > 0 {
@@ -826,16 +992,8 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 }
                 for point in track { include(point) }
                 for vertices in worldVerts {
-                    for v in vertices where preview || abs(v.y-floorY) < 0.06 {
+                    for v in vertices where abs(v.y-floorY) < 0.06 || Slice.intersects(v.y-floorY,v.y-floorY) {
                         include(toMap(v.x,v.z))
-                    }
-                }
-                if preview {
-                    for plane in planes where plane.alignment == .vertical {
-                        for vertex in plane.geometry.boundaryVertices {
-                            let p = world(plane.transform,vertex)
-                            include(toMap(p.x,p.z))
-                        }
                     }
                 }
                 if bounds.isNull { include(.zero) }
@@ -913,7 +1071,8 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                     obs.move(to:a); obs.addLine(to:b); obs.strokePath()
                 }
             }
-            let axis = directions.axis
+            let axis = survey.align(directions)
+            let locked = survey.axis != nil
             let corridor = LidarMagRecorder.grayContext(W,H)
             corridor.setFillColor(gray:0,alpha:1)
             corridor.fill(CGRect(x:0,y:0,width:W,height:H))
@@ -924,7 +1083,10 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                     ctx.setLineWidth(20)
                     ctx.setLineJoin(.round)
                     ctx.setLineCap(.round)
-                    ctx.addLines(between:track)
+                    for (i,p) in track.enumerated() {
+                        if i == 0 || breaks.contains(i) { ctx.move(to:p) }
+                        else { ctx.addLine(to:p) }
+                    }
                     ctx.strokePath()
                 }
             }
@@ -934,7 +1096,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
 
             let out = LidarMagRecorder.grayContext(W, H)
             out.setFillColor(gray: 0, alpha: 1); out.fill(CGRect(x: 0, y: 0, width: W, height: H))
-            if append {
+            if append && !preview {
                 guard let old = UIImage(contentsOfFile: oldPlanURL.path)?.cgImage,
                       old.width == W, old.height == H else {
                     if !preview { DispatchQueue.main.async { self.mapStatus = "Не удалось прочитать прежний PNG в размере карты" } }
@@ -971,14 +1133,44 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 let row = rp + y*out.bytesPerRow
                 for x in 0..<W where row[x] == 0 { row[x] = 222 }
             }
+            if preview {
+                if let plan = survey.merge(out,origin:CGPoint(x:ox,y:oy),estimated:uncertain) {
+                    DispatchQueue.main.async {
+                        guard self.generation == token else { return }
+                        self.livePlan = plan
+                        self.aligned = locked
+                    }
+                }
+                return
+            }
+            // Сохраняем снятые участки, если ARKit выгрузил дальнюю геометрию.
+            // Последнее наблюдение приоритетно везде, где оно есть.
+            if let cached = survey.canvas, survey.floor != nil {
+                let dx = Int((ox-Double(survey.bounds.minX)).rounded())
+                let dy = Int((oy-Double(survey.bounds.minY)).rounded())
+                let left = max(0,-dx), right = min(W,cached.width-dx)
+                let top = max(0,-dy), bottom = min(H,cached.height-dy)
+                if left < right && top < bottom {
+                    let src = cached.data!.assumingMemoryBound(to:UInt8.self)
+                    for y in top..<bottom {
+                        let row = rp + y*out.bytesPerRow
+                        let offset = (y+dy)*cached.bytesPerRow+dx
+                        for x in left..<right where row[x] == 222 {
+                            row[x] = src[offset+x]
+                        }
+                    }
+                }
+            }
+            survey.canvas = nil
+            survey.votes = nil
+            survey.base = nil
             if let cg = out.makeImage() {
                 let plan = PlanPreview(image: UIImage(cgImage: cg), origin: CGPoint(x: ox,y: oy),
-                                       estimatedFloor: estimated)
+                                       estimatedFloor: uncertain)
                 DispatchQueue.main.async {
                     if self.generation == token { self.livePlan = plan }
                 }
             }
-            if preview { return }
             var saved: [URL] = []
             if let cg = out.makeImage(), let data = UIImage(cgImage: cg).pngData() {
                 let url = dir.appendingPathComponent(baseName + "_plan.png")
@@ -1030,28 +1222,6 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
     }
 }
 
-struct ARCameraPreviewView: UIViewRepresentable {
-let session: ARSession
-let showMesh: Bool
-func makeUIView(context: Context) -> ARView {
-let arView = ARView(frame: .zero)
-arView.automaticallyConfigureSession = false
-arView.session = session
-if showMesh {
-arView.debugOptions.insert([.showSceneUnderstanding, .showAnchorGeometry])
-}
-return arView
-}
-func updateUIView(_ uiView: ARView, context: Context) {
-if showMesh {
-if !uiView.debugOptions.contains(.showSceneUnderstanding) {
-uiView.debugOptions.insert([.showSceneUnderstanding, .showAnchorGeometry])
-}
-} else {
-uiView.debugOptions.remove([.showSceneUnderstanding, .showAnchorGeometry])
-}
-}
-}
 enum MapTapMode: Int, CaseIterable {
 case setStart = 0
 case setDirection = 1
@@ -1198,91 +1368,109 @@ Text("Нажмите «Загрузить план», чтобы выбрать 
 }
 private struct LivePlanView: View {
     @ObservedObject var recorder: LidarMagRecorder
-    @State private var nearby = false
+    var full = false
+    @State private var scale: CGFloat = 1
+    @State private var focus: CGPoint?
+    @GestureState private var translation = CGSize.zero
+    @GestureState private var magnification: CGFloat = 1
+
+    private func limited(_ value: CGFloat) -> CGFloat { min(5,max(0.035,value)) }
+
+    private func fit(_ size: CGSize) {
+        guard let plan = recorder.livePlan else { return }
+        let w = plan.image.size.width, h = plan.image.size.height
+        focus = CGPoint(x:plan.origin.x+w/2,y:plan.origin.y+h/2)
+        scale = limited(min(size.width/w,size.height/h)*0.9)
+    }
 
     var body: some View {
-        VStack(spacing: 6) {
-            HStack {
-                Label("План сверху", systemImage: "map.fill").font(.headline)
-                Spacer()
-                Picker("Масштаб", selection: $nearby) {
-                    Text("Весь").tag(false)
-                    Text("Рядом").tag(true)
+        GeometryReader { geo in
+            let zoom = limited(scale * magnification)
+            let start = CGPoint(x:recorder.startEstX,y:recorder.startEstY)
+            let anchor = focus ?? recorder.position ?? start
+            let mid = CGPoint(x:geo.size.width/2+translation.width,y:geo.size.height/2+translation.height)
+            ZStack(alignment:.bottomTrailing) {
+                surface(anchor:anchor,mid:mid,zoom:zoom)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance:5)
+                        .updating($translation) { value,state,_ in state = value.translation }
+                        .onEnded { value in
+                            focus = CGPoint(x:anchor.x-value.translation.width/zoom,
+                                            y:anchor.y-value.translation.height/zoom)
+                        })
+                    .simultaneousGesture(MagnificationGesture()
+                        .updating($magnification) { value,state,_ in state = value }
+                        .onEnded { value in scale = limited(scale*value) })
+                if recorder.livePlan == nil {
+                    Label("Плавно покажите пол и стены",systemImage:"viewfinder")
+                        .font(.subheadline.bold()).padding(12).background(.regularMaterial,in:Capsule())
+                        .frame(maxWidth:.infinity,maxHeight:.infinity).allowsHitTesting(false)
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 156)
+                HStack(alignment:.bottom) {
+                    let meters = zoom < 0.25 ? 10 : (zoom < 1 ? 3 : 1)
+                    VStack(spacing:4) {
+                        Text("\(meters) м").font(.caption.bold())
+                        Rectangle().frame(width:CGFloat(meters)*39.37007874*zoom,height:2)
+                    }.padding(9).background(.regularMaterial,in:RoundedRectangle(cornerRadius:10))
+                    Spacer()
+                    VStack(spacing:0) {
+                        Button { fit(geo.size) } label: {
+                            Image(systemName:"arrow.up.left.and.arrow.down.right").frame(width:46,height:46)
+                        }.accessibilityLabel("Весь план")
+                        Divider().frame(width:32)
+                        Button { focus = nil; scale = 1.45 } label: {
+                            Image(systemName:focus == nil ? "location.fill" : "location").frame(width:46,height:46)
+                        }.accessibilityLabel("К телефону")
+                    }.background(.regularMaterial,in:RoundedRectangle(cornerRadius:14))
+                }.padding(12)
             }
+            .clipped()
+            .onAppear { if !full { fit(geo.size) } }
+        }
+        .frame(height:full ? nil : 320)
+        .clipShape(RoundedRectangle(cornerRadius:full ? 0 : 16))
+    }
+
+    private func surface(anchor: CGPoint, mid: CGPoint, zoom: CGFloat) -> some View {
+        Canvas { context,size in
+            func screen(_ p: CGPoint) -> CGPoint {
+                CGPoint(x:mid.x+(p.x-anchor.x)*zoom,y:mid.y+(p.y-anchor.y)*zoom)
+            }
+            context.fill(Path(CGRect(origin:.zero,size:size)),with:.color(Color(white:222.0/255)))
             if let plan = recorder.livePlan {
-                Canvas { context, size in
-                    let image = plan.image
-                    let center = CGPoint(x: size.width/2, y: size.height/2)
-                    let origin = plan.origin
-                    let point = recorder.pathPoints.last ?? origin
-                    let fit = min(size.width/image.size.width, size.height/image.size.height)
-                    let scale = nearby ? min(size.width,size.height)/(6*39.37007874) : fit
-                    let focus = nearby ? CGPoint(x: point.x-origin.x, y: point.y-origin.y)
-                        : CGPoint(x: image.size.width/2, y: image.size.height/2)
-                    let rect = CGRect(x: center.x-focus.x*scale, y: center.y-focus.y*scale,
-                                      width: image.size.width*scale, height: image.size.height*scale)
-                    context.draw(Image(uiImage: image).interpolation(.none), in: rect)
-                    if recorder.showRoute && recorder.pathPoints.count > 1 {
-                        var line = Path()
-                        for (index,p) in recorder.pathPoints.enumerated() {
-                            let q = CGPoint(x: rect.minX+(p.x-origin.x)*scale,
-                                            y: rect.minY+(p.y-origin.y)*scale)
-                            if index == 0 { line.move(to:q) } else { line.addLine(to:q) }
-                        }
-                        context.stroke(line, with:.color(.white),lineWidth:5)
-                        context.stroke(line, with:.color(.blue),lineWidth:3)
-                    }
-                    if recorder.isRecording && !recorder.pathPoints.isEmpty {
-                        let x = rect.minX + (point.x-origin.x)*scale
-                        let y = rect.minY + (point.y-origin.y)*scale
-                        if let angle = recorder.cameraAngle {
-                            var arrow = Path()
-                            arrow.move(to: CGPoint(x:x,y:y))
-                            for a in [angle-0.35,angle+0.35] {
-                                arrow.addLine(to: CGPoint(x:x+CGFloat(cos(a))*24,y:y+CGFloat(sin(a))*24))
-                            }
-                            arrow.closeSubpath()
-                            context.fill(arrow, with: .color(.blue))
-                        }
-                        let dot = Path(ellipseIn: CGRect(x:x-6,y:y-6,width:12,height:12))
-                        context.fill(dot, with: .color(.blue))
-                        context.stroke(dot, with: .color(.white), lineWidth: 2)
-                    }
-                    let meter = scale * 39.37007874
-                    if meter < size.width-64 {
-                        let bar = CGRect(x:12,y:size.height-22,width:meter,height:3)
-                        context.fill(Path(bar.insetBy(dx:-2,dy:-2)), with: .color(.white))
-                        context.fill(Path(bar), with: .color(.black))
-                        context.draw(Text("1 м").font(.caption.bold()).foregroundColor(.blue),
-                                     at: CGPoint(x:bar.maxX+20,y:bar.midY))
-                    }
-                }
-                .frame(height: 300)
-                .background(Color(white: 0.87))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                HStack(spacing: 10) {
-                    ForEach(["Стены", "Мебель", "Не снято", "Проход"], id: \.self) { label in
-                        HStack(spacing: 4) {
-                            RoundedRectangle(cornerRadius: 3)
-                                .fill(Color(white: label == "Стены" ? 0.10 : label == "Мебель" ? 0.48 : label == "Проход" ? 1 : 0.87))
-                                .frame(width: 12,height: 12)
-                                .overlay(RoundedRectangle(cornerRadius: 3).stroke(.gray.opacity(0.5)))
-                            Text(label)
-                        }
-                    }
-                }.font(.caption2)
-                if plan.estimatedFloor {
-                    Text("Высота пола приблизительная. Покажите пол камере.")
-                        .font(.caption).foregroundColor(.orange)
-                }
-            } else {
-                ProgressView("Покажите пол и стены")
-                    .frame(maxWidth: .infinity, minHeight: 300)
+                let rect = CGRect(origin:screen(plan.origin),size:CGSize(
+                    width:plan.image.size.width*zoom,height:plan.image.size.height*zoom))
+                context.draw(Image(uiImage:plan.image).interpolation(.none),in:rect)
             }
-            Text(recorder.buildMap ? "Слой препятствий 50–180 см над полом" : "Синяя линия — маршрут · План защищён от изменений").font(.caption).foregroundColor(.secondary)
+            if recorder.showRoute {
+                var line = Path()
+                for (i,p) in recorder.pathPoints.enumerated() {
+                    if i == 0 { line.move(to:screen(p)) } else { line.addLine(to:screen(p)) }
+                }
+                context.stroke(line,with:.color(.white),lineWidth:5)
+                context.stroke(line,with:.color(.blue),lineWidth:3)
+            }
+            if let point = recorder.position, recorder.isRecording {
+                let p = screen(point)
+                let color = recorder.isTrackingGood && !recorder.paused ? Color.blue : Color.orange
+                if let a = recorder.cameraAngle {
+                    func radial(_ angle: Double,_ length: CGFloat) -> CGPoint {
+                        CGPoint(x:p.x+CGFloat(cos(angle))*length,y:p.y+CGFloat(sin(angle))*length)
+                    }
+                    var arrow = Path()
+                    arrow.move(to:radial(a,22))
+                    arrow.addLine(to:radial(a+2.35,14))
+                    arrow.addLine(to:p)
+                    arrow.addLine(to:radial(a-2.35,14))
+                    arrow.closeSubpath()
+                    context.stroke(arrow,with:.color(.white),lineWidth:4)
+                    context.fill(arrow,with:.color(color))
+                } else {
+                    let dot = Path(ellipseIn:CGRect(x:p.x-7,y:p.y-7,width:14,height:14))
+                    context.fill(dot,with:.color(color))
+                    context.stroke(dot,with:.color(.white),lineWidth:2)
+                }
+            }
         }
     }
 }
@@ -1391,7 +1579,58 @@ struct ContentView: View {
         }
     }
 
+    private var activeScan: some View {
+        VStack(spacing:0) {
+            HStack(spacing:12) {
+                Image(systemName:recorder.paused ? "pause.circle.fill" : "location.north.circle.fill")
+                    .font(.title).foregroundColor(recorder.isTrackingGood && !recorder.paused ? .teal : .orange)
+                VStack(alignment:.leading,spacing:3) {
+                    Text(recorder.siteName).font(.headline).lineLimit(1)
+                    Text(recorder.paused ? "Пауза · Возобновите на том же месте" : recorder.trackingStatus)
+                        .font(.caption).lineLimit(2)
+                }
+                Spacer()
+                if recorder.buildMap {
+                    Text(recorder.aligned ? "Оси найдены" : "Ищу оси").font(.caption.bold())
+                } else { Text("\(recorder.pointsCount) строк").font(.caption.monospacedDigit()) }
+            }.padding(12)
+            LivePlanView(recorder:recorder,full:true)
+            if recorder.buildMap {
+                if recorder.livePlan?.estimatedFloor == true {
+                    Text("Уточняю высоту · Покажите пол").font(.caption.bold()).foregroundColor(.orange).padding(.top,8)
+                }
+                Text("Стены — графит · Мебель — серый · Проход — белый")
+                    .font(.caption2).padding(.top,8)
+            }
+            HStack(spacing:0) {
+                if recorder.buildMap {
+                    Button { recorder.togglePause() } label: {
+                        Image(systemName:recorder.paused ? "play.fill" : "pause.fill").frame(width:48,height:48)
+                    }.background(.thinMaterial,in:RoundedRectangle(cornerRadius:14))
+                    .padding(.leading,12)
+                    .accessibilityLabel(recorder.paused ? "Продолжить" : "Пауза")
+                }
+                actionBar
+            }
+        }
+        .toolbar(.hidden,for:.tabBar)
+    }
+
+
     private var scanner: some View {
+        ZStack {
+            if recorder.isRecording && (recorder.buildMap || recorder.showRoute) {
+                activeScan
+            } else { setup }
+        }
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+            if !busy { recorder.startPreview() }
+        }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+    }
+
+    private var setup: some View {
         ScrollView {
             VStack(spacing:14) {
                 Picker("Режим",selection:Binding(get:{recorder.buildMap},set:{ value in
@@ -1414,17 +1653,6 @@ struct ContentView: View {
                                isOn:Binding(get:{recorder.appendMode},set:{ enabled in
                                    recorder.selectMode(plan:recorder.buildMap,automatic:enabled)
                                }))
-                    }
-                }
-                ZStack(alignment:.topTrailing) {
-                    ARCameraPreviewView(session:recorder.arSession,showMesh:recorder.buildMap && recorder.showLidarMesh)
-                        .frame(height:busy ? 105 : 145).cornerRadius(16)
-                    if recorder.buildMap {
-                        Button { recorder.showLidarMesh.toggle() } label: {
-                            Label("Сетка",systemImage:recorder.showLidarMesh ? "eye" : "eye.slash")
-                                .font(.caption.bold()).padding(9).background(.black.opacity(0.62),in:Capsule())
-                                .foregroundColor(.white)
-                        }.padding(8)
                     }
                 }
                 Label(recorder.trackingStatus,systemImage:recorder.isTrackingGood ? "checkmark.circle.fill" : "viewfinder")
@@ -1462,11 +1690,7 @@ struct ContentView: View {
         }
         .scrollDismissesKeyboard(.immediately)
         .safeAreaInset(edge:.bottom) { actionBar }
-        .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = true
-            if !busy { recorder.startPreview() }
-        }
-        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+
     }
 
     private var manualSettings: some View {
