@@ -1941,116 +1941,408 @@ private enum MagneticDTW {
         return result.count >= 25 ? result : []
     }
 
-    static func locate(_ query: [SIMD2<Double>], in routes: [[Sample]]) -> CGPoint? {
-        guard query.count >= 25, let first = query.first,
-              query.contains(where:{ hypot($0.x-first.x,$0.y-first.y) > 2 }) else { return nil }
-        var candidates = [(Double,CGPoint)]()
-        for route in routes where route.count >= query.count {
-            for reverse in [false,true] {
-                var prev = [Double](repeating:0,count:route.count+1)
-                var row = prev
-                for q in query {
-                    row[0] = .infinity
-                    for j in 1...route.count {
-                        let sample = route[reverse ? route.count-j : j-1]
-                        let delta = sample.field-q
-                        let cost = abs(delta.x)+0.6*abs(delta.y)
-                        row[j] = cost + min(prev[j-1],prev[j]+0.45,row[j-1]+0.45)
+    struct Fix {
+        let point: CGPoint
+        let course: Double
+        let error: Double
+    }
+
+    // Remove a constant bias and shared gain, retaining the relative channel amplitudes.
+    static func normalize(_ a: inout [SIMD2<Double>]) -> Bool {
+        let mean = a.reduce(SIMD2<Double>.zero,+) / Double(a.count)
+        var energy = 0.0
+        for i in a.indices {
+            a[i] -= mean
+            energy += a[i].x*a[i].x + a[i].y*a[i].y
+        }
+        let rms = sqrt(energy / Double(a.count))
+        guard rms > 0.85 else { return false }
+        for i in a.indices { a[i] /= rms }
+        return true
+    }
+
+    static func locate(_ query: [SIMD2<Double>], in routes: [[Sample]]) -> Fix? {
+        var q = query
+        let n = q.count
+        guard n >= 25, normalize(&q) else { return nil }
+        var candidates = [Fix]()
+        var ref = q
+        var prev = [Double](repeating:.infinity,count:n+1), row = prev
+        for route in routes where route.count >= n {
+            for start in 0...(route.count-n) {
+                for i in 0..<n { ref[i] = route[start+i].field }
+                guard normalize(&ref) else { continue }
+                for reverse in [false,true] {
+                    for j in 0...n { prev[j] = j == 0 ? 0 : .infinity }
+                    for i in 1...n {
+                        let lo = max(1,i-4), hi = min(n,i+4)
+                        row[lo-1] = .infinity
+                        if hi < n { row[hi+1] = .infinity }
+                        for j in lo...hi {
+                            let d = ref[reverse ? n-j : j-1] - q[i-1]
+                            row[j] = abs(d.x)+0.7*abs(d.y)+min(prev[j-1],min(prev[j],row[j-1])+0.12)
+                        }
+                        swap(&prev,&row)
                     }
-                    swap(&prev,&row)
-                }
-                for j in 1...route.count {
-                    let cost = prev[j]/Double(query.count)
-                    if cost < 6 {
-                        candidates.append((cost,route[reverse ? route.count-j : j-1].point))
-                    }
+                    let error = prev[n]/Double(n)
+                    guard error < 0.65 else { continue }
+                    let end = reverse ? start : start+n-1
+                    let p = route[end].point, a = route[end+(reverse ? 8 : -8)].point
+                    guard distance(p,a) > 10 else { continue }
+                    candidates.append(Fix(point:p,course:atan2(p.y-a.y,p.x-a.x),error:error))
                 }
             }
         }
-        guard let best = candidates.min(by:{ $0.0 < $1.0 }), best.0 < 4 else { return nil }
-        for (cost,p) in candidates where cost < best.0*1.25+0.45 {
-            if hypot(best.1.x-p.x,best.1.y-p.y) > 79 { return nil }
+        guard let best = candidates.min(by:{ $0.error < $1.error }), best.error < 0.4 else { return nil }
+        for other in candidates where other.error < best.error*1.25+0.09 {
+            if distance(best.point,other.point) > 79 { return nil }
         }
-        return best.1
+        return best
+    }
+}
+
+private func distance(_ a: CGPoint,_ b: CGPoint) -> Double { hypot(a.x-b.x,a.y-b.y) }
+
+private struct Gait {
+    var heading = 0.0
+    var last = 0.0, peak = -1.0, step = -1.0
+    var fast = 0.0, slow = 0.0
+    mutating func update(_ time: Double,_ vertical: Double,_ rate: Double,_ rotation: Double,_ bearing: Double?) -> Bool {
+        let dt = time-last
+        last = time
+        guard dt > 0, dt < 0.25 else {
+            heading = bearing ?? heading
+            fast = 0; slow = 0; peak = -1
+            return false
+        }
+        heading += rate*dt
+        if let b = bearing {
+            let d = b-heading
+            heading += (1-exp(-dt/3))*atan2(sin(d),cos(d))
+        }
+        fast += (1-exp(-dt/0.045))*(vertical-fast)
+        slow += (1-exp(-dt/0.4))*(vertical-slow)
+        let signal = fast-slow
+        if rotation > 2.7 || time-step < 0.29 { peak = -1; return false }
+        if signal > 0.075 && time-peak > 0.42 { peak = time }
+        guard signal < -0.045, (0.07...0.42).contains(time-peak) else { return false }
+        step = time; peak = -1
+        return true
+    }
+}
+
+private struct WalkGrid {
+    let w: Int, h: Int, pixels: [UInt8], origin: CGPoint
+    func clear(_ a: CGPoint,_ b: CGPoint) -> Bool {
+        func free(_ x:Int,_ y:Int) -> Bool {
+            x >= 0 && y >= 0 && x < w && y < h && pixels[y*w+x] >= 245
+        }
+        let length = distance(a,b)
+        guard length.isFinite, length <= Double(w+h), abs(a.x-origin.x) <= CGFloat(w),
+              abs(a.y-origin.y) <= CGFloat(h) else { return false }
+        let n = max(1,Int(ceil(length*2)))
+        var x = Int(floor(a.x-origin.x)), y = Int(floor(a.y-origin.y))
+        guard free(x,y) else { return false }
+        for i in 1...n {
+            let t = CGFloat(i)/CGFloat(n)
+            let u = Int(floor(a.x-origin.x+(b.x-a.x)*t)), v = Int(floor(a.y-origin.y+(b.y-a.y)*t))
+            guard free(u,v), free(x,v), free(u,y) else { return false }
+            x = u; y = v
+        }
+        return true
+    }
+}
+
+private struct PedestrianFilter {
+    struct Particle { var p: CGPoint; var angle: Double }
+    let grid: WalkGrid
+    var cloud = [Particle]()
+    var position: CGPoint?
+    var previousHeading = 0.0
+    var age = 0
+
+    mutating func advance(_ heading:Double,_ stride:Double) {
+        defer { previousHeading = heading }
+        guard !cloud.isEmpty else { return }
+        age += 1
+        let turn = heading-previousHeading
+        cloud = cloud.compactMap { item in
+            let angle = item.angle+turn+Double.random(in:-0.09...0.09)
+            let length = stride*Double.random(in:0.83...1.17)
+            let p = CGPoint(x:item.p.x+length*cos(angle),y:item.p.y+length*sin(angle))
+            return grid.clear(item.p,p) ? Particle(p:p,angle:angle) : nil
+        }
+        if age > 20 || cloud.count < 12 { cloud = []; position = nil; return }
+        resample(nil)
+    }
+
+    mutating func correct(_ fix:MagneticDTW.Fix,_ heading:Double) -> Bool {
+        guard grid.clear(fix.point,fix.point) else { return false }
+        if let p = position {
+            guard distance(p,fix.point) < 80, grid.clear(p,fix.point),
+                  cloud.contains(where:{ distance($0.p,fix.point) < 42 && grid.clear($0.p,fix.point) }) else { return false }
+            for i in cloud.indices { cloud[i].angle += heading-previousHeading }
+        } else {
+            for i in 0..<360 {
+                let a = fix.course+Double.random(in:-0.55...0.55)
+                let p = CGPoint(x:fix.point.x+Double.random(in:-10...10),y:fix.point.y+Double.random(in:-10...10))
+                cloud.append(Particle(p:grid.clear(fix.point,p) ? p : fix.point,angle:i%5 == 0 ? Double.random(in:-3.14...3.14) : a))
+            }
+        }
+        previousHeading = heading; age = 0
+        resample(fix)
+        return position != nil
+    }
+
+    mutating func resample(_ fix: MagneticDTW.Fix?) {
+        var sum = 0.0
+        let cumulative = cloud.map { item -> Double in
+            var weight = 1.0
+            if let f = fix {
+                let z = distance(item.p,f.point)/(12+35*f.error)
+                weight = grid.clear(item.p,f.point) ? exp(-0.5*z*z) : 0
+            }
+            sum += weight
+            return sum
+        }
+        guard sum > 0 else { cloud = []; position = nil; return }
+        var j = 0, sample = [Particle]()
+        let offset = Double.random(in:0..<1)
+        for i in 0..<360 {
+            let target = (Double(i)+offset)*sum/360
+            while j+1 < cloud.count && cumulative[j] <= target { j += 1 }
+            sample.append(cloud[j])
+        }
+        cloud = sample
+        // Return an actual walkable hypothesis near the dominant cluster.
+        var best = 0.0, chosen: CGPoint?
+        for i in stride(from:0,to:cloud.count,by:9) {
+            let p = cloud[i].p
+            if let old = position, !grid.clear(old,p) { continue }
+            let votes = cloud.reduce(0.0) { $0 + max(0,1-distance(p,$1.p)/40) }
+            if votes > best { best = votes; chosen = p }
+        }
+        position = best >= 65 ? chosen : nil
+        if position == nil { cloud = [] }
+    }
+}
+
+private struct RouteGraph {
+    var nodes = [CGPoint]()
+    var edges = [Set<Int>]()
+    let grid: WalkGrid
+    func nearest(_ p:CGPoint, limit:Double) -> Int? {
+        var best = limit, index:Int?
+        for i in nodes.indices {
+            let d = distance(nodes[i],p)
+            if d < best && grid.clear(nodes[i],p) { best = d; index = i }
+        }
+        return index
+    }
+    mutating func add(_ route:[MagneticDTW.Sample]) {
+        var last:Int?, previous:CGPoint?
+        for (i,s) in route.enumerated() {
+            let p = s.point
+            guard grid.clear(p,p) else { last = nil; previous = nil; continue }
+            if let a = previous, distance(a,p)>36 || !grid.clear(a,p) { last = nil }
+            previous = p
+            if let k = last, distance(nodes[k],p)<22 && i+1<route.count && grid.clear(nodes[k],p) { continue }
+            let id = nearest(p,limit:12) ?? nodes.count
+            if id == nodes.count { nodes.append(p); edges.append([]) }
+            if let k = last, k != id, grid.clear(nodes[k],nodes[id]) {
+                edges[k].insert(id); edges[id].insert(k)
+            }
+            last = id
+        }
+    }
+    func path(_ start:CGPoint,_ goal:CGPoint) -> [CGPoint] {
+        guard let a = nearest(start,limit:48), let b = nearest(goal,limit:48) else { return [] }
+        var cost = Array(repeating:Double.infinity,count:nodes.count)
+        var parent = Array(repeating:-1,count:nodes.count), open:Set<Int> = [a]
+        cost[a] = 0
+        while let i = open.min(by:{ cost[$0] < cost[$1] }) {
+            open.remove(i)
+            if i == b { break }
+            for j in edges[i] {
+                let d = cost[i]+distance(nodes[i],nodes[j])
+                if d < cost[j] { cost[j] = d; parent[j] = i; open.insert(j) }
+            }
+        }
+        guard cost[b].isFinite else { return [] }
+        var back = [goal], i = b
+        while i >= 0 { back.append(nodes[i]); i = parent[i] }
+        var result = [start]
+        while let p = back.popLast() {
+            if result.count >= 2 {
+                let u = result[result.count-2], v = result[result.count-1]
+                let cross = (v.x-u.x)*(p.y-u.y)-(v.y-u.y)*(p.x-u.x)
+                if abs(cross) <= 6*distance(u,p), grid.clear(u,p) { result.removeLast() }
+            }
+            result.append(p)
+        }
+        return result
     }
 }
 
 private final class Navigator: ObservableObject {
     @Published var running = false
-    @Published var message = "Для поиска нужны записи маршрутов этого объекта."
+    @Published var message = "Выберите длину шага и начните движение"
     @Published var point: CGPoint?
     @Published var count = 0
+    @Published var steps = 0
+    @Published var cm = 70
+    @Published var graph: RouteGraph?
+    @Published var goal: CGPoint?
+    @Published var line = [CGPoint]()
+    private var filter: PedestrianFilter?
+    private var gait = Gait()
     private var token = UUID()
     private let motion = CMMotionManager()
     private let queue = DispatchQueue(label:"scanner.dtw",qos:.userInitiated)
     private var window = [SIMD2<Double>]()
     private var working = false
-    private var lastTime = 0.0
+    private var interval = [SIMD2<Double>]()
+    private var moving = false
+    private var lastSample = 0.0
+    private var pending: MagneticDTW.Fix?
+    private var size = 25
+    private var nextSearch = 25
+    private var samples = 0
+    private var epoch = 0
+
+    func route() {
+        if let p = point, let target = goal { line = graph?.path(p,target) ?? [] }
+        else { line = [] }
+    }
 
     func stop() {
         token = UUID()
         running = false
         motion.stopDeviceMotionUpdates()
-        window = []
-        point = nil
-        lastTime = 0
-        working = false
+        interval = []; window = []; gait = Gait(); steps = 0
+        graph = nil; filter = nil; point = nil; goal = nil; line = []
+        moving = false; working = false; lastSample = 0
+        pending = nil; size = 25; nextSearch = 25; samples = 0
         message = "Поиск остановлен"
     }
 
-    func start(site:String,folder:URL) {
+    func start(site:String,folder:URL,image:UIImage) {
         stop()
-        guard motion.isDeviceMotionAvailable && motion.isMagnetometerAvailable else {
-            message = "Магнитометр недоступен"; return
+        guard motion.isDeviceMotionAvailable && motion.isMagnetometerAvailable, let cg = image.cgImage else {
+            message = "Нет карты или датчиков"; return
         }
+        let d = UserDefaults.standard
+        let origin = CGPoint(x:d.double(forKey:site+".ox"),y:d.double(forKey:site+".oy"))
         count = 0
         running = true
-        message = "Читаю локальные CSV…"
+        message = "Строю граф из CSV…"
         let id = token
         queue.async {
+            let w = cg.width, h = cg.height
+            guard let ctx = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:w,
+                                      space:CGColorSpaceCreateDeviceGray(),bitmapInfo:CGImageAlphaInfo.none.rawValue),
+                  let ptr = ctx.data else {
+                DispatchQueue.main.async {
+                    if self.token == id { self.stop(); self.message = "Ошибка чтения плана" }
+                }
+                return
+            }
+            ctx.draw(cg,in:CGRect(x:0,y:0,width:w,height:h))
+            let bytes = UnsafeBufferPointer(start:ptr.assumingMemoryBound(to:UInt8.self),count:w*h)
+            let grid = WalkGrid(w:w,h:h,pixels:Array(bytes),origin:origin)
             let files = (try? FileManager.default.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)) ?? []
             let routes = files.filter { $0.pathExtension.lowercased()=="csv" }.map {
                 MagneticDTW.read($0,site:site)
             }.filter { !$0.isEmpty }
+            var network = RouteGraph(grid:grid)
+            for r in routes { network.add(r) }
+            let built = network
             DispatchQueue.main.async {
                 guard self.token == id else { return }
                 self.count = routes.count
-                guard !routes.isEmpty else {
+                guard !built.nodes.isEmpty else {
                     self.running = false
-                    self.message = "Нет подходящих CSV. Запишите маршрут длиной от 5 секунд."
+                    self.message = "Нет маршрутов в проходах текущей карты"
                     return
                 }
+                self.graph = built
+                self.filter = PedestrianFilter(grid:grid)
                 self.message = "Идите по записанному маршруту"
-                self.motion.deviceMotionUpdateInterval = 0.2
+                self.motion.deviceMotionUpdateInterval = 0.02
                 self.motion.startDeviceMotionUpdates(using:.xArbitraryCorrectedZVertical,to:.main) { [weak self] data,_ in
-                    guard let self = self, self.token == id else { return }
-                    guard let data = data, data.magneticField.accuracy != .uncalibrated else {
-                        self.window = []; self.point = nil; self.message = "Ожидаю калибровку компаса"; return
+                    guard let self = self, self.token == id, let data = data else { return }
+                    self.update(data,routes,id)
+                }
+            }
+        }
+    }
+
+    private func update(_ data:CMDeviceMotion,_ routes:[[MagneticDTW.Sample]],_ id:UUID) {
+        let g = data.gravity, a = data.userAcceleration, r = data.rotationRate
+        let t = data.timestamp, m = data.attitude.rotationMatrix
+        let x = m.m21-m.m31, y = m.m22-m.m32
+        let vertical = -(a.x*g.x+a.y*g.y+a.z*g.z)
+        let rate = r.x*g.x+r.y*g.y+r.z*g.z
+        let before = gait.step
+        let detected = gait.update(t,vertical,rate,sqrt(r.x*r.x+r.y*r.y+r.z*r.z),hypot(x,y)>0.5 ? atan2(-y,x) : nil)
+        if t-before > 1.15 {
+            if moving {
+                interval = []; moving = false; epoch += 1
+                message = "Стоим · позиция зафиксирована"
+            }
+            return
+        }
+        if detected {
+            window += interval
+            samples += interval.count
+            interval = []
+            if window.count > 75 { window.removeFirst(window.count-75) }
+            steps += moving ? 1 : 2
+            moving = true
+            filter?.advance(gait.heading,Double(cm)/2.54)
+            point = filter?.position
+            route()
+            message = point == nil ? "Поиск · окно \(size/5) с" : "По шагам · \(filter?.age ?? 0) после привязки"
+            guard !working, window.count >= size, samples >= nextSearch else { return }
+            let query = Array(window.suffix(size)), generation = epoch, atStep = steps
+            working = true; nextSearch = samples+5
+            queue.async {
+                let fix = MagneticDTW.locate(query,in:routes)
+                DispatchQueue.main.async {
+                    guard self.token == id else { return }
+                    self.working = false
+                    guard self.epoch == generation, self.moving, self.steps == atStep else { return }
+                    guard let f = fix else {
+                        self.pending = nil
+                        let longest = routes.map(\.count).max() ?? 25
+                        self.size = min(75,longest,self.size+25)
+                        self.message = "Нет точной привязки · окно \(self.size/5) с"
+                        return
                     }
-                    if data.timestamp-self.lastTime > 0.6 { self.window = []; self.point = nil }
-                    self.lastTime = data.timestamp
-                    let m = data.magneticField.field, g = data.gravity
-                    self.window.append(MagneticDTW.features(m.x,m.y,m.z,g.x,g.y,g.z))
-                    if self.window.count > 25 { self.window.removeFirst() }
-                    guard self.window.count == 25 else {
-                        self.message = "Собираю измерения · \(self.window.count)/25"; return
-                    }
-                    guard !self.working else { return }
-                    self.working = true
-                    let samples = self.window
-                    self.queue.async {
-                        let match = MagneticDTW.locate(samples,in:routes)
-                        DispatchQueue.main.async {
-                            guard self.token == id else { return }
-                            self.working = false
-                            guard self.window.count == 25 else { return }
-                            self.point = match
-                            self.message = match == nil ? "Нет однозначного совпадения" : "Оценка по магнитному полю"
+                    if self.point == nil {
+                        defer { self.pending = f }
+                        guard let old = self.pending, distance(old.point,f.point)<100 else {
+                            self.message = "Проверяю совпадение"; return
                         }
+                    }
+                    if self.filter?.correct(f,self.gait.heading) == true {
+                        self.point = self.filter?.position
+                        self.route()
+                        self.pending = nil; self.size = 25
+                        self.message = "Магнитная привязка · \(query.count/5) с"
                     }
                 }
             }
         }
+        guard moving, t-lastSample >= 0.19 else { return }
+        lastSample = t
+        guard data.magneticField.accuracy != .uncalibrated else {
+            interval = []; window = []; pending = nil; epoch += 1
+            message = "Ожидаю калибровку компаса"; return
+        }
+        let b = data.magneticField.field
+        interval.append(MagneticDTW.features(b.x,b.y,b.z,g.x,g.y,g.z))
+
     }
 }
 
@@ -2061,7 +2353,7 @@ private struct NavigationPanel: View {
     @Environment(\.scenePhase) private var phase
     var body: some View {
         VStack(spacing:16) {
-            Text("Навигация · DTW").font(.title2.bold())
+            Text("Навигация").font(.title2.bold())
             Text(recorder.siteName).font(.headline)
             if let image = image {
                 Canvas { context,size in
@@ -2069,6 +2361,27 @@ private struct NavigationPanel: View {
                     let w = image.size.width*scale, h = image.size.height*scale
                     let rect = CGRect(x:(size.width-w)/2,y:(size.height-h)/2,width:w,height:h)
                     context.draw(Image(uiImage:image),in:rect)
+                    if let graph = locator.graph {
+                        func screen(_ p:CGPoint) -> CGPoint {
+                            CGPoint(x:rect.minX+(p.x-graph.grid.origin.x)*scale,
+                                    y:rect.minY+(p.y-graph.grid.origin.y)*scale)
+                        }
+                        var network = Path()
+                        for i in graph.nodes.indices {
+                            for j in graph.edges[i] where j > i {
+                                network.move(to:screen(graph.nodes[i]))
+                                network.addLine(to:screen(graph.nodes[j]))
+                            }
+                        }
+                        context.stroke(network,with:.color(.teal.opacity(0.5)),lineWidth:2)
+                        var path = Path()
+                        path.addLines(locator.line.map(screen))
+                        context.stroke(path,with:.color(.orange),lineWidth:4)
+                        if let target = locator.goal {
+                            let p = screen(target)
+                            context.fill(Path(ellipseIn:CGRect(x:p.x-6,y:p.y-6,width:12,height:12)),with:.color(.red))
+                        }
+                    }
                     if let p = locator.point {
                         let d = UserDefaults.standard
                         let x = p.x-CGFloat(d.double(forKey:recorder.siteName+".ox"))
@@ -2078,13 +2391,35 @@ private struct NavigationPanel: View {
                         context.stroke(Path(ellipseIn:dot),with:.color(.white),lineWidth:3)
                     }
                 }
+                .overlay {
+                    GeometryReader { proxy in
+                        Color.clear.contentShape(Rectangle()).onTapGesture { p in
+                            guard let graph = locator.graph else { return }
+                            let size = proxy.size
+                            let k = min(size.width/image.size.width,size.height/image.size.height)
+                            let x = (p.x-size.width/2)/k+image.size.width/2
+                            let y = (p.y-size.height/2)/k+image.size.height/2
+                            let target = CGPoint(x:x+graph.grid.origin.x,y:y+graph.grid.origin.y)
+                            locator.goal = graph.nearest(target,limit:48).map { graph.nodes[$0] }
+                            locator.route()
+                        }
+                    }
+                }
+                if locator.running {
+                    Text("Шаги · \(locator.steps)   Узлы · \(locator.graph?.nodes.count ?? 0)")
+                    Text(locator.goal == nil ? "Коснитесь линии графа для выбора цели" :
+                        (locator.point == nil ? "Цель выбрана · ждём позицию" :
+                            (locator.line.isEmpty ? "Нет связного пути" : "Путь к цели выделен оранжевым"))).font(.caption)
+                } else {
+                    Stepper("Длина шага · \(locator.cm) см",value:$locator.cm,in:40...100,step:5)
+                }
                 Text(locator.message).font(.headline)
                 Text("Маршрутов в базе · \(locator.count)").font(.caption)
                 Button(locator.running ? "Остановить" : "Определить положение") {
                     if locator.running { locator.stop() }
-                    else { locator.start(site:recorder.siteName,folder:recorder.siteFile("plan.png").deletingLastPathComponent()) }
+                    else { locator.start(site:recorder.siteName,folder:recorder.siteFile("plan.png").deletingLastPathComponent(),image:image) }
                 }.buttonStyle(.borderedProminent)
-                Text("Экспериментальный режим. Используйте CSV с общей привязкой к текущему плану.")
+                Text("Экспериментально. Держите телефон перед собой. Используйте маршруты с общей привязкой к плану.")
                     .font(.caption).foregroundColor(.secondary)
             } else {
                 Text("Выберите объект с сохранённой картой на вкладке «Сканер».")
