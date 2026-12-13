@@ -2814,6 +2814,7 @@ private struct RouteGraph {
 private struct Tracker {
     struct Track {
         var filter: PedestrianFilter
+        var previous: Anchor
         var hits = 1
         var misses = 0
     }
@@ -2829,18 +2830,108 @@ private struct Tracker {
         position != nil && tracks[0].hits >= 3 && tracks[0].filter.age <= 3 && tracks[0].misses == 0
     }
     mutating func advance(_ yaw:Double,_ length:Double) {
+        odometer += length
         for i in tracks.indices { tracks[i].filter.advance(yaw,length) }
         tracks.removeAll { $0.filter.position == nil }
     }
-    mutating func update(_ fixes:[MagneticDTW.Fix], yaw:Double) {
+    // Keep the last accepted magnetic position even if all particles disappear.
+    // Distances are in inches, angles in radians, time in monotonic seconds.
+    struct Anchor {
+        let fix: MagneticDTW.Fix
+        let yaw: Double
+        let time: Double
+        let odometer: Double
+    }
+    var anchor: Anchor?
+    var odometer = 0.0
+    var rejected = false
+    var accepted: MagneticDTW.Fix?
+    var pending: Anchor?
+
+    func reachable(_ f:MagneticDTW.Fix, from a:Anchor, yaw:Double, time:Double) -> Bool {
+        let elapsed = max(0,time-a.time)
+        let walked = max(0,odometer-a.odometer)
+        let budget = min(walked*(cameraMotion ? 1.18 : 1.40),elapsed*105)+24
+        let d = distance(a.fix.point,f.point)
+        guard d <= budget else { return false }
+        if !graph.grid.clear(a.fix.point,f.point) {
+            let path = graph.path(a.fix.point,f.point)
+            guard path.count >= 2 else { return false }
+            var length = 0.0
+            for i in 1..<path.count {
+                length += distance(path[i-1],path[i])
+                if length > budget { return false }
+            }
+        }
+        // Compare relative turns, not absolute phone azimuth. Widen after gaps.
+        let turn = yaw-a.yaw
+        if walked < 160 && elapsed < 5 {
+            let angle = f.course-a.fix.course-turn
+            if cos(angle) < -0.25 { return false }
+            if d > 24 && cos(turn)>0.85 {
+                let heading = a.fix.course+turn
+                let dx = f.point.x-a.fix.point.x, dy = f.point.y-a.fix.point.y
+                let forward = dx*cos(heading)+dy*sin(heading)
+                let lateral = abs(dx*sin(heading)-dy*cos(heading))
+                if forward < -12 || lateral > 21+0.38*walked { return false }
+            }
+        }
+        return true
+    }
+
+    mutating func update(_ raw:[MagneticDTW.Fix], yaw:Double,
+                         time:Double = ProcessInfo.processInfo.systemUptime) {
+        accepted = nil
+        rejected = false
+        var fixes = raw
+        if let a = anchor {
+            fixes = raw.filter { reachable($0,from:a,yaw:yaw,time:time) }
+            rejected = !raw.isEmpty && fixes.isEmpty
+            // Keep dead reckoning intact while investigating a displaced match.
+            if let p = position {
+                let close = fixes.filter { distance(p,$0.point)<40 && graph.grid.clear(p,$0.point) }
+                if !close.isEmpty {
+                    fixes = close
+                    pending = nil
+                } else if fixes.count == 1, let candidate = fixes.first {
+                    if let old = pending, time-old.time < 4, odometer-old.odometer >= 12,
+                       reachable(candidate,from:old,yaw:yaw,time:time) {
+                        tracks.removeAll()
+                        pending = nil
+                    } else {
+                        pending = Anchor(fix:candidate,yaw:yaw,time:time,odometer:odometer)
+                        fixes = []; rejected = true
+                    }
+                } else {
+                    pending = nil
+                    rejected = !raw.isEmpty
+                    fixes = []
+                }
+            }
+        }
+        fuse(fixes,yaw:yaw,time:time)
+        guard fixes.count == 1, let f = fixes.first, position != nil,
+              tracks[0].misses == 0 else { return }
+        accepted = f
+        anchor = Anchor(fix:f,yaw:yaw,time:time,odometer:odometer)
+        pending = nil
+    }
+
+    private mutating func fuse(_ fixes:[MagneticDTW.Fix], yaw:Double,time:Double) {
+
         ambiguous = fixes.count > 1
         var used = Set<Int>()
         for i in tracks.indices {
             guard let p = tracks[i].filter.position else { continue }
-            let options = fixes.indices.filter { !used.contains($0) && graph.grid.clear(p,fixes[$0].point) }
+            let previous = tracks[i].previous
+            let options = fixes.indices.filter {
+                !used.contains($0) && graph.grid.clear(p,fixes[$0].point)
+                    && reachable(fixes[$0],from:previous,yaw:yaw,time:time)
+            }
             let closest = options.min { distance(p,fixes[$0].point)<distance(p,fixes[$1].point) }
             if let j = closest, distance(p,fixes[j].point)<40,
                tracks[i].filter.correct(fixes[j],yaw) {
+                tracks[i].previous = Anchor(fix:fixes[j],yaw:yaw,time:time,odometer:odometer)
                 tracks[i].hits += 1; tracks[i].misses = 0; used.insert(j)
             } else {
                 tracks[i].misses += 1
@@ -2849,7 +2940,10 @@ private struct Tracker {
         tracks.removeAll { $0.misses >= 7 || ($0.misses >= 3 && (!fixes.isEmpty || $0.hits < 2)) }
         for j in fixes.indices where !used.contains(j) && tracks.count < 5 {
             var f = PedestrianFilter(grid:graph.grid,network:graph,cameraMotion:cameraMotion)
-            if f.correct(fixes[j],yaw) { tracks.append(Track(filter:f)) }
+            if f.correct(fixes[j],yaw) {
+                let initial = Anchor(fix:fixes[j],yaw:yaw,time:time,odometer:odometer)
+                tracks.append(Track(filter:f,previous:initial))
+            }
         }
     }
 }
@@ -3075,7 +3169,7 @@ private final class Navigator: ObservableObject {
             queue.async {
                 let fixes = MagneticDTW.matches(query,in:routes,grid:grid,prior:prior)
                 var result = snapshot
-                result.update(fixes,yaw:yaw)
+                result.update(fixes,yaw:yaw,time:t)
                 let corrected = result
                 DispatchQueue.main.async {
                     guard self.token == id else { return }
@@ -3089,14 +3183,17 @@ private final class Navigator: ObservableObject {
                     self.route()
                     // Estimate residual differences against the reference phone only
                     // from confirmed, unambiguous global matches. Session-local.
-                    if prior == nil, fixes.count == 1, let f = fixes.first, self.strong, f.error < 0.22 {
+                    if prior == nil, fixes.count == 1, let f = corrected.accepted, self.strong, f.error < 0.22 {
                         let adjusted = self.correction + f.residual*0.2
                         self.correction = SIMD2(min(8,max(-8,adjusted.x)),min(5,max(-5,adjusted.y)))
                     }
-                    if !self.assisted, fixes.count == 1, let f = fixes.first, self.strong, self.replay.isEmpty {
+                    if !self.assisted, fixes.count == 1, let f = corrected.accepted, self.strong, self.replay.isEmpty {
                         self.gait.ekf.observe(f,step:self.steps,nominal:Double(self.cm)/2.54,grid:grid)
                     }
-                    if fixes.count != 1 {
+                    if corrected.rejected {
+                        self.size = 25
+                        self.message = "DTW противоречит пути · перепроверяю"
+                    } else if fixes.count != 1 && corrected.accepted == nil {
                         let longest = routes.map(\.count).max() ?? 25
                         self.size = self.size >= min(75,longest) && fixes.isEmpty ? 25 : min(75,longest,self.size+25)
                         self.message = fixes.isEmpty ? "Нет совпадения · окно \(self.size/5) с" :
