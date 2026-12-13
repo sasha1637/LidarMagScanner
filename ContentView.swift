@@ -1316,6 +1316,8 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                     if self.generation == token { self.livePlan = plan }
                 }
             }
+            let check = out.makeImage().flatMap { PlanMask.read($0) }?.inspect(PlanMask.widthCM).zones
+            let report = check.map { "Зон прохода • " + String($0) } ?? "Нет проверки"
             var saved: [URL] = []
             if let cg = out.makeImage(), let data = UIImage(cgImage: cg).pngData() {
                 let url = dir.appendingPathComponent(baseName + "_plan.png")
@@ -1327,7 +1329,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             }
             DispatchQueue.main.async {
                 self.exportURLs.append(contentsOf: saved)
-                self.mapStatus = saved.isEmpty ? "Карта: ошибка сохранения" : "Карта готова: \(W)×\(H) px, плоскостей \(planes.count)"
+                self.mapStatus = saved.isEmpty ? "Карта: ошибка сохранения" : "Карта готова: \(W)×\(H) px · \(report)"
             }
         }
         if preview { return }
@@ -1620,6 +1622,139 @@ private struct LivePlanView: View {
     }
 }
 
+private extension PlanMask {
+    static func read(_ cg:CGImage) -> PlanMask? {
+        let w = cg.width, h = cg.height
+        guard w<=8000,h<=8000,
+              let ctx = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:w,
+                                  space:CGColorSpaceCreateDeviceGray(),bitmapInfo:CGImageAlphaInfo.none.rawValue),
+              let ptr = ctx.data else { return nil }
+        ctx.draw(cg,in:CGRect(x:0,y:0,width:w,height:h))
+        let bytes = UnsafeBufferPointer(start:ptr.assumingMemoryBound(to:UInt8.self),count:w*h)
+        return PlanMask(w:w,h:h,pixels:Array(bytes))
+    }
+
+    func image(overlay:[UInt8]? = nil) -> UIImage? {
+        var space = CGColorSpaceCreateDeviceGray()
+        if overlay != nil {
+            let palette:[UInt8] = [25,34,49, 255,255,255, 182,213,218, 251,110,100, 255,219,140, 99,115,133]
+            guard let indexed = CGColorSpace(indexedBaseSpace:CGColorSpaceCreateDeviceRGB(),
+                                             last:5,colorTable:palette) else { return nil }
+            space = indexed
+        }
+        guard let provider = CGDataProvider(data:Data(overlay ?? pixels) as CFData),
+              let cg = CGImage(width:w,height:h,bitsPerComponent:8,bitsPerPixel:8,bytesPerRow:w,
+                               space:space,bitmapInfo:CGBitmapInfo(rawValue:0),provider:provider,
+                               decode:nil,shouldInterpolate:false,intent:.defaultIntent) else { return nil }
+        return UIImage(cgImage:cg)
+    }
+}
+
+private struct PlanEditor: View {
+    let url:URL
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("navigation.bodyWidthCM") private var width = 45
+    @State private var original:PlanMask?
+    @State private var image:UIImage?
+    @State private var mode = 0
+    @State private var zoom = 1.0
+    @State private var overlay = true
+    @State private var edits = [(CGRect,UInt8)]()
+    @State private var selection:CGRect?
+    @State private var status = "Загружаю план…"
+    @State private var busy = true
+    @State private var confirm = false
+
+    private func render(save:Bool = false) {
+        busy = true
+        let base = original, changes = edits, cm = width, show = overlay, file = url
+        DispatchQueue.global(qos:.userInitiated).async {
+            do {
+                let loaded = base ?? (UIImage(contentsOfFile:file.path)?.cgImage).flatMap { PlanMask.read($0) }
+                guard let source = loaded else { throw CocoaError(.fileReadCorruptFile) }
+                var map = source
+                for (r,c) in changes { map.paint(r,c) }
+                if save {
+                    guard let png = map.image()?.pngData() else { throw CocoaError(.fileWriteUnknown) }
+                    let backup = file.deletingLastPathComponent().appendingPathComponent("backup_"+UUID().uuidString+".png")
+                    try FileManager.default.copyItem(at:file,to:backup)
+                    try png.write(to:file,options:.atomic)
+                    DispatchQueue.main.async { busy = false; dismiss() }
+                } else {
+                    let check = map.inspect(cm)
+                    guard let preview = map.image(overlay:show ? check.overlay : nil) else { throw CocoaError(.fileReadUnknown) }
+                    DispatchQueue.main.async {
+                        original = source; image = preview; busy = false
+                        status = check.zones == 0 ? "Нет доступных проходов" :
+                            (check.zones == 1 ? "Все проходы связаны" : "Отдельных зон • \(check.zones)")
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async { busy = false; status = error.localizedDescription }
+            }
+        }
+    }
+
+    private func canvas(_ image:UIImage) -> some View {
+        GeometryReader { proxy in
+            let scale = max(0.001,min(proxy.size.width/image.size.width,proxy.size.height/image.size.height)*zoom)
+            ScrollView([.horizontal,.vertical]) {
+                Image(uiImage:image).interpolation(.none).resizable()
+                    .frame(width:image.size.width*scale,height:image.size.height*scale)
+                    .overlay {
+                        if let r = selection {
+                            Rectangle().stroke(Color.blue,lineWidth:2)
+                                .frame(width:r.width,height:r.height).position(x:r.midX,y:r.midY)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance:0)
+                        .onChanged { v in
+                            let a = v.startLocation, b = v.location
+                            selection = CGRect(x:min(a.x,b.x),y:min(a.y,b.y),
+                                width:max(scale,abs(a.x-b.x)),height:max(scale,abs(a.y-b.y)))
+                        }
+                        .onEnded { _ in
+                            guard let r = selection, mode != 0 else { return }
+                            selection = nil
+                            edits.append((r.applying(CGAffineTransform(scaleX:1/scale,y:1/scale)),mode == 1 ? 26 : 255))
+                            render()
+                        },including:mode == 0 ? .none : .all)
+            }.scrollDisabled(mode != 0)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing:12) {
+            Text(status).font(.headline)
+            if let image = image { canvas(image) }
+            if busy { ProgressView() }
+            if overlay {
+                Text("Жёлтый — не обследовано · Красный — вне основной зоны · Голубой — запас по ширине").font(.caption)
+            }
+            Toggle("Проверка проходов",isOn:$overlay).onChange(of:overlay) { _ in render() }
+            Stepper("Ширина человека · \(width) см",value:$width,in:0...90,step:5)
+                .onChange(of:width) { _ in render() }
+            HStack {
+                Image(systemName:"magnifyingglass")
+                Slider(value:$zoom,in:1...12)
+                Button("Отменить") { edits.removeLast(); render() }.disabled(edits.isEmpty)
+            }
+            Picker("Работа с планом",selection:$mode) {
+                Text("Просмотр").tag(0)
+                Text("Преграда").tag(1)
+                Text("Проход").tag(2)
+            }.pickerStyle(.segmented)
+            Text(mode == 0 ? "Увеличьте план и перемещайте его пальцем" : "Выделите прямоугольник пальцем").font(.caption)
+            Button("Сохранить план") { confirm = true }.buttonStyle(.borderedProminent).disabled(edits.isEmpty)
+        }.padding().disabled(busy).navigationTitle("Проверка карты").navigationBarTitleDisplayMode(.inline)
+        .onAppear { render() }
+        .confirmationDialog("Обновить карту объекта? Исходный PNG останется в «Планах».",isPresented:$confirm,titleVisibility:.visible) {
+            Button("Сохранить с копией") { render(save:true) }
+        }
+    }
+}
+
 private struct FileHistory: View {
     let plans: Bool
     let use: (URL) -> Void
@@ -1668,6 +1803,11 @@ private struct FileHistory: View {
                             }
                             Spacer()
                             ShareLink(item:url) { Image(systemName:"square.and.arrow.up") }
+                        }
+                        if current {
+                            NavigationLink(destination:PlanEditor(url:url)) {
+                                Label("Проверить и исправить проходы",systemImage:"slider.horizontal.3")
+                            }.font(.subheadline)
                         }
                         if plans {
                             Button(current ? "Маршрут по карте объекта" : "Выбрать для маршрута вручную") { use(url) }
@@ -2325,6 +2465,91 @@ private struct Gait {
     }
 }
 
+// One map pixel is one inch. The navigation mask never changes the source PNG.
+private struct PlanMask {
+    let w:Int, h:Int
+    var pixels:[UInt8]
+    static let widthKey = "navigation.bodyWidthCM"
+    static var widthCM:Int { UserDefaults.standard.object(forKey:widthKey) as? Int ?? 45 }
+
+    // Two-pass chamfer transform (5 axial, 7 diagonal). Canvas edges are blocked.
+    func clearance(_ cm:Int) -> [UInt8] {
+        let limit = min(240,Int(ceil(Double(cm)*5/5.08)))
+        var d = pixels.map { $0 >= 245 ? UInt8(250) : 0 }
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y*w+x
+                if d[i] == 0 { continue }
+                var v = min(x+1,y+1,w-x,h-y)*5
+                if x>0 { v = min(v,Int(d[i-1])+5) }
+                if y>0 {
+                    v = min(v,Int(d[i-w])+5)
+                    if x>0 { v = min(v,Int(d[i-w-1])+7) }
+                    if x+1<w { v = min(v,Int(d[i-w+1])+7) }
+                }
+                d[i] = UInt8(min(v,250))
+            }
+        }
+        for y in (0..<h).reversed() {
+            for x in (0..<w).reversed() {
+                let i = y*w+x
+                if d[i] == 0 { continue }
+                var v = Int(d[i])
+                if x+1<w { v = min(v,Int(d[i+1])+5) }
+                if y+1<h {
+                    v = min(v,Int(d[i+w])+5)
+                    if x>0 { v = min(v,Int(d[i+w-1])+7) }
+                    if x+1<w { v = min(v,Int(d[i+w+1])+7) }
+                }
+                d[i] = UInt8(v)
+            }
+        }
+        for i in d.indices { d[i] = Int(d[i]) > limit ? 255 : 0 }
+        return d
+    }
+
+    // Four-neighbour connectivity matches WalkGrid's diagonal corner rule.
+    func inspect(_ cm:Int) -> (zones:Int, overlay:[UInt8]) {
+        var mask = clearance(cm)
+        var largest = 0, seed = -1, zones = 0
+        var stack = [Int]()
+        func flood(_ first:Int,_ from:UInt8,_ to:UInt8) -> Int {
+            var count = 0
+            func push(_ i:Int) {
+                if mask[i] == from { mask[i] = to; stack.append(i) }
+            }
+            push(first)
+            while let i = stack.popLast() {
+                count += 1
+                if i%w>0 { push(i-1) }
+                if i%w+1<w { push(i+1) }
+                if i>=w { push(i-w) }
+                if i+w<mask.count { push(i+w) }
+            }
+            return count
+        }
+        for i in mask.indices where mask[i] == 255 {
+            let count = flood(i,255,3)
+            zones += 1
+            if count>largest { largest = count; seed = i }
+        }
+        if seed>=0 { _ = flood(seed,3,1) }
+        for i in mask.indices where mask[i] == 0 {
+            let p = pixels[i]
+            mask[i] = p>=245 ? 2 : (p>=200 ? 4 : (p>=80 ? 5 : 0))
+        }
+        return (zones,mask)
+    }
+
+    mutating func paint(_ rect:CGRect,_ color:UInt8) {
+        let r = rect.standardized.integral.intersection(CGRect(x:0,y:0,width:w,height:h))
+        guard !r.isEmpty else { return }
+        for y in Int(r.minY)..<Int(r.maxY) {
+            for x in Int(r.minX)..<Int(r.maxX) { pixels[y*w+x] = color }
+        }
+    }
+}
+
 private struct WalkGrid {
     let w: Int, h: Int, pixels: [UInt8], origin: CGPoint
     func clear(_ a: CGPoint,_ b: CGPoint) -> Bool {
@@ -2613,21 +2838,17 @@ private final class Navigator: ObservableObject {
         let origin = CGPoint(x:d.double(forKey:site+".ox"),y:d.double(forKey:site+".oy"))
         count = 0
         running = true
-        message = "Строю граф из CSV…"
+        let bodyWidth = PlanMask.widthCM
+        message = "Проверяю проходы и строю граф…"
         let id = token
         queue.async {
-            let w = cg.width, h = cg.height
-            guard let ctx = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:w,
-                                      space:CGColorSpaceCreateDeviceGray(),bitmapInfo:CGImageAlphaInfo.none.rawValue),
-                  let ptr = ctx.data else {
+            guard let map = PlanMask.read(cg) else {
                 DispatchQueue.main.async {
                     if self.token == id { self.stop(); self.message = "Ошибка чтения плана" }
                 }
                 return
             }
-            ctx.draw(cg,in:CGRect(x:0,y:0,width:w,height:h))
-            let bytes = UnsafeBufferPointer(start:ptr.assumingMemoryBound(to:UInt8.self),count:w*h)
-            let grid = WalkGrid(w:w,h:h,pixels:Array(bytes),origin:origin)
+            let grid = WalkGrid(w:map.w,h:map.h,pixels:map.clearance(bodyWidth),origin:origin)
             let routes: [[MagneticDTW.Sample]]
             do {
                 var indexed = try MagneticIndex.load(folder:folder,site:site)
@@ -2649,7 +2870,7 @@ private final class Navigator: ObservableObject {
                 self.count = routes.count
                 guard !built.nodes.isEmpty else {
                     self.running = false
-                    self.message = "Нет маршрутов в проходах текущей карты"
+                    self.message = "Нет доступных маршрутов. Проверьте CSV и ширину проходов."
                     return
                 }
                 self.graph = built
@@ -2754,6 +2975,7 @@ private final class Navigator: ObservableObject {
 private struct NavigationPanel: View {
     @ObservedObject var recorder: LidarMagRecorder
     @StateObject private var locator = Navigator()
+    @AppStorage("navigation.bodyWidthCM") private var bodyWidth = 45
     @State private var image: UIImage?
     @Environment(\.scenePhase) private var phase
     var body: some View {
@@ -2816,6 +3038,7 @@ private struct NavigationPanel: View {
                         (locator.point == nil ? "Цель выбрана · ждём позицию" :
                             (locator.line.isEmpty ? "Нет связного пути" : "Путь к цели выделен оранжевым"))).font(.caption)
                 } else {
+                    Stepper("Ширина человека · \(bodyWidth) см",value:$bodyWidth,in:0...90,step:5)
                     Stepper("Длина шага · \(locator.cm) см",value:$locator.cm,in:40...100,step:5)
                 }
                 if locator.running {
