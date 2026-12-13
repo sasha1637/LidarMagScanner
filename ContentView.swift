@@ -111,6 +111,8 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
     private let planQueue = DispatchQueue(label: "scanner.plan", qos: .userInitiated)
     private var rendering = false
     private var generation = 0
+    private var nextDepth = 0.0
+    private let depthSlot = DispatchSemaphore(value:1)
     private var nextPreview = 0.0
     private var cameraHeights: [Double] = []
     
@@ -170,6 +172,10 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             config.planeDetection = [.horizontal, .vertical]
             // ARKit исключает распознанных людей из реконструируемой сетки.
             config.frameSemantics.formUnion(Self.peopleMode)
+            let combined = Self.peopleMode.union(.sceneDepth)
+            if ARWorldTrackingConfiguration.supportsFrameSemantics(combined) {
+                config.frameSemantics = combined
+            }
         }
         // Дорисовка: ARKit узнаёт место по сохранённой карте и продолжает в той же системе координат
         if appendMode {
@@ -234,6 +240,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         paused = false
         gap = true
         breaks.removeAll()
+        nextDepth = 0
         nextPreview = 0
         if buildMap { livePlan = nil }
         lastPlanPoint = 0
@@ -419,6 +426,18 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 let previous = cameraAngle ?? heading
                 cameraAngle = previous + (heading-previous).remainder(dividingBy: 2 * .pi)
             } else { cameraAngle = nil }
+            if buildMap && frame.timestamp >= nextDepth, let depth = frame.sceneDepth,
+               depthSlot.wait(timeout:.now()) == .success {
+                nextDepth = frame.timestamp + 0.21
+                let pose = frame.camera.transform, intrinsics = frame.camera.intrinsics
+                let size = frame.camera.imageResolution, time = frame.timestamp
+                let map = depth.depthMap, mask = frame.segmentationBuffer
+                let current = survey, slot = depthSlot
+                planQueue.async {
+                    defer { slot.signal() }
+                    current.observe(map,mask:mask,intrinsics:intrinsics,size:size,pose:pose,time:time)
+                }
+            }
             if buildMap && !rendering && frame.timestamp >= nextPreview {
                 nextPreview = frame.timestamp + 0.65
                 buildObstacleMap(preview: true)
@@ -759,6 +778,90 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
 
     // Состояние одного обхода. Доступ только с последовательной planQueue.
     private final class Survey {
+        struct Evidence {
+            var first: TimeInterval
+            var last: TimeInterval
+            var hits = 1
+            var stable: Bool { hits >= 3 && last-first >= 0.65 }
+            mutating func see(_ time: TimeInterval) {
+                guard !stable, time-last >= 0.18 else { return }
+                if time-last > 1.2 { first = time; hits = 0 }
+                hits += 1
+                last = time
+            }
+        }
+
+        // Один голос на пространственную ячейку с каждого нового кадра глубины.
+        var observations = [SIMD3<Int32>:Evidence]()
+        var depthFrames = 0
+        func observe(_ buffer: CVPixelBuffer, mask: CVPixelBuffer?, intrinsics: simd_float3x3,
+                     size: CGSize, pose: simd_float4x4, time: TimeInterval) {
+            guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_DepthFloat32,
+                  CVPixelBufferLockBaseAddress(buffer,.readOnly) == kCVReturnSuccess else { return }
+            defer { CVPixelBufferUnlockBaseAddress(buffer,.readOnly) }
+            guard let data = CVPixelBufferGetBaseAddress(buffer) else { return }
+            let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
+            let pitch = CVPixelBufferGetBytesPerRow(buffer)
+            let sx = Float(size.width)/Float(w), sy = Float(size.height)/Float(h)
+            let fx = intrinsics.columns.0.x, fy = intrinsics.columns.1.y
+            let cx = intrinsics.columns.2.x, cy = intrinsics.columns.2.y
+            var people: UnsafeMutablePointer<UInt8>?
+            var mw = 0, mh = 0, mp = 0
+            if let mask = mask {
+                guard CVPixelBufferGetPixelFormatType(mask) == kCVPixelFormatType_OneComponent8,
+                      CVPixelBufferLockBaseAddress(mask,.readOnly) == kCVReturnSuccess else { return }
+                people = CVPixelBufferGetBaseAddress(mask)?.assumingMemoryBound(to:UInt8.self)
+                mw = CVPixelBufferGetWidth(mask)
+                mh = CVPixelBufferGetHeight(mask)
+                mp = CVPixelBufferGetBytesPerRow(mask)
+            }
+            defer { if let mask = mask { CVPixelBufferUnlockBaseAddress(mask,.readOnly) } }
+            var seen = Set<SIMD3<Int32>>()
+            for y in stride(from:0,to:h,by:3) {
+                let row = data.advanced(by:y*pitch).assumingMemoryBound(to:Float.self)
+                for x in stride(from:0,to:w,by:3) {
+                    let z = row[x]
+                    guard z > 0.25 && z < 5.5 else { continue }
+                    if let people = people, people[(y*mh/h)*mp+x*mw/w] > 64 { continue }
+                    let px = (Float(x)*sx-cx)*z/fx
+                    let py = (cy-Float(y)*sy)*z/fy
+                    let p = pose * SIMD4<Float>(px,py,-z,1)
+                    let v = SIMD3<Int32>(Int32(floorf(p.x*8)),Int32(floorf(p.y*8)),Int32(floorf(p.z*8)))
+                    seen.insert(v)
+                }
+            }
+            if !seen.isEmpty { depthFrames += 1 }
+            for v in seen {
+                if observations[v] == nil { observations[v] = Evidence(first:time,last:time) }
+                else { observations[v]?.see(time) }
+            }
+            if depthFrames % 32 == 0 {
+                observations = observations.filter { $0.value.stable || time-$0.value.last < 2 }
+            }
+        }
+
+        func filterFurniture(_ obs: CGContext, floorY: Float, slice: Slice, ox: Double, oy: Double,
+                             project: (Float,Float) -> CGPoint) {
+            guard depthFrames > 0 else { return }
+            let w = obs.width, h = obs.height
+            var supported = [UInt8](repeating:0,count:w*h)
+            for (v,e) in observations where e.stable {
+                let bottom = Float(v.y)/8-floorY
+                guard slice.intersects(bottom,bottom+0.125) else { continue }
+                let p = project((Float(v.x)+0.5)/8,(Float(v.z)+0.5)/8)
+                let x = Int((p.x-CGFloat(ox)).rounded()), y = Int((p.y-CGFloat(oy)).rounded())
+                guard x >= -6 && y >= -6 && x < w+6 && y < h+6 else { continue }
+                for j in max(0,y-6)...min(h-1,y+6) {
+                    for i in max(0,x-6)...min(w-1,x+6) { supported[j*w+i] = 1 }
+                }
+            }
+            let data = obs.data!.assumingMemoryBound(to:UInt8.self)
+            for y in 0..<h {
+                let row = data + y*obs.bytesPerRow
+                for x in 0..<w where supported[y*w+x] == 0 { row[x] = 0 }
+            }
+        }
+
         var floor: Float?
         var axis: CGFloat?
         var candidate: CGFloat?
@@ -1125,6 +1228,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 }
             }
             LidarMagRecorder.close(free, 7)
+            survey.filterFurniture(obs,floorY:floorY,slice:slice,ox:ox,oy:oy,project:toMap)
             LidarMagRecorder.close(obs, 5)
             LidarMagRecorder.open(obs, 3)
 
@@ -1200,6 +1304,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                     }
                 }
             }
+            survey.observations.removeAll()
             survey.canvas = nil
             survey.votes = nil
             survey.base = nil
