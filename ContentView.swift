@@ -472,6 +472,11 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         }
     }
 
+    func navigationHeader() -> String {
+        let metadata = "(Device: \(getDeviceIdentifier())) (Site: \(siteName))"
+        return "Timestamp,accelX(g),accelY(g),accelZ(g),accelUserX(g),accelUserY(g),accelUserZ(g),gyroX(rad/s),gyroY(rad/s),gyroZ(rad/s),Roll(rads),Pitch(rads),Yaw(rads),TrueMagHeadingº,MagHeadingº,calMagX(µT),calMagY(µT),calMagZ(µT),rawMagX(µT),rawMagY(µT),rawMagZ(µT),qX,qY,qZ,qW,estX,estY,Pressure(kPa), relative Alt(m),\"" + metadata.replacingOccurrences(of:"\"",with:"\"\"") + "\""
+    }
+
     private func getDeviceIdentifier() -> String {
         var systemInfo = utsname()
         uname(&systemInfo)
@@ -2090,7 +2095,7 @@ private enum MagneticIndex {
             """)
         let mark = try statement("INSERT INTO current VALUES(?,?,?)")
         defer { sqlite3_finalize(mark) }
-        for file in files where file.pathExtension.lowercased()=="csv" && (only == nil || only?.lastPathComponent == file.lastPathComponent) {
+        for file in files where file.pathExtension.lowercased()=="csv" && !file.lastPathComponent.hasPrefix("NavTest_") && (only == nil || only?.lastPathComponent == file.lastPathComponent) {
             let info = try file.resourceValues(forKeys:[.contentModificationDateKey,.fileSizeKey])
             guard let date = info.contentModificationDate, let size = info.fileSize else { throw Failure.sqlite }
             guard sqlite3_bind_text(mark,1,file.lastPathComponent,-1,unsafeBitCast(-1,to:sqlite3_destructor_type.self)) == SQLITE_OK,
@@ -2991,12 +2996,147 @@ private struct RelativeMotion {
     }
 }
 
+private struct NavInput: Codable {
+    let timestamp: Double
+    let gravity, acceleration, gyro, field: SIMD3<Double>
+    let x, y: Double
+    let calibrated: Bool
+    let reference: CGPoint?
+    let delta: SIMD2<Double>?
+    let lost: Bool
+}
+
+private struct NavEvent: Codable {
+    let timestamp: Double
+    let candidates: [CGPoint]
+    let accepted, filtered, reference: CGPoint?
+    let decision: String
+    let rawMeters, filteredMeters: Double?
+}
+
+private final class NavLog {
+    struct Settings: Codable {
+        let site: String
+        let assisted: Bool
+        let cm: Int
+        let origin: CGPoint
+        let width, height: Int
+    }
+    let url: URL
+    private let csv, journal: FileHandle
+    private let encoder = JSONEncoder()
+    private var rows = Data(), entries = Data()
+    private let clock = DateFormatter()
+
+    init(folder:URL, settings:Settings, header:String) throws {
+        let name = "NavTest_" + UUID().uuidString
+        url = folder.appendingPathComponent(name+".jsonl")
+        let table = url.deletingPathExtension().appendingPathExtension("csv")
+        try Data((header+",ARKitXY\n").utf8).write(to:table)
+        try (encoder.encode(settings)+Data([10])).write(to:url)
+        csv = try FileHandle(forWritingTo:table)
+        journal = try FileHandle(forWritingTo:url)
+        try csv.seekToEnd()
+        try journal.seekToEnd()
+        clock.locale = Locale(identifier:"en_US_POSIX")
+        clock.dateFormat = "dd-MMM-yyyy HH:mm:ss.SSS"
+    }
+
+    func append<T:Encodable>(_ value:T) throws {
+        entries.append(try encoder.encode(value))
+        entries.append(10)
+    }
+
+    func record(_ input:NavInput, angles:[Double], quaternion:[Double], point:CGPoint?) throws {
+        try append(input)
+        var cells = [clock.string(from:Date())]
+        for v in [input.gravity+input.acceleration,input.acceleration,input.gyro] {
+            cells += [String(v.x),String(v.y),String(v.z)]
+        }
+        cells += angles.map { String($0) }
+        let b = input.field
+        cells += ["","",String(b.x),String(b.y),String(b.z),"","",""]
+        cells += quaternion.map { String($0) }
+        cells += [point.map { String(Double($0.x)) } ?? "",point.map { String(Double($0.y)) } ?? "","","",""]
+        cells.append(input.reference.map { "\($0.x)|\($0.y)" } ?? "")
+        rows.append(contentsOf:(cells.joined(separator:",")+"\n").utf8)
+        if entries.count >= 16384 { try flush() }
+    }
+
+    func flush() throws {
+        try csv.write(contentsOf:rows)
+        rows.removeAll(keepingCapacity:true)
+        try journal.write(contentsOf:entries)
+        entries.removeAll(keepingCapacity:true)
+    }
+
+    static func read(_ url:URL,site:String,origin:CGPoint,width:Int,height:Int) throws -> (Settings,[NavInput]) {
+        let decoder = JSONDecoder()
+        let lines = try Data(contentsOf:url).split(separator:10)
+        guard let first = lines.first else { throw CocoaError(.fileReadCorruptFile) }
+        let settings = try decoder.decode(Settings.self,from:first)
+        guard settings.site == site, settings.origin == origin, settings.width == width,
+              settings.height == height else { throw CocoaError(.fileReadCorruptFile) }
+        var inputs = [NavInput]()
+        for line in lines.dropFirst() {
+            if let input = try? decoder.decode(NavInput.self,from:line) { inputs.append(input) }
+            else { _ = try decoder.decode(NavEvent.self,from:line) }
+        }
+        guard !inputs.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        return (settings,inputs)
+    }
+}
+
 private final class Navigator: ObservableObject {
+    private var log: NavLog?
+    private var cameraLost = false
+    private var playback: Timer?
+    @Published var reference: CGPoint?
+    @Published var playing = false
+    @Published var lastLog: URL?
+    @Published var logStatus = ""
+
+    func findLog(_ site:String) {
+        lastLog = UserDefaults.standard.string(forKey:site+".navTest").flatMap { name in
+            let folder = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0]
+            let file = folder.appendingPathComponent(name)
+            return FileManager.default.fileExists(atPath:file.path) ? file : nil
+        }
+    }
+
+    private func play(_ inputs:[NavInput],_ routes:[[MagneticDTW.Sample]],_ id:UUID) {
+        var index = 0, pairs = 0
+        var sum = 0.0
+        playback = Timer.scheduledTimer(withTimeInterval:0.04,repeats:true) { [weak self] timer in
+            guard let self = self, self.token == id else { timer.invalidate(); return }
+            guard !self.working else { return }
+            if index == inputs.count {
+                self.stop()
+                self.message = pairs == 0 ? "Повтор завершён · нет пар" :
+                    String(format:"Повтор · средняя ошибка %.2f м (%d пар)",sum/Double(pairs),pairs)
+                return
+            }
+            for _ in 0..<8 where index < inputs.count {
+                let input = inputs[index]
+                index += 1
+                if input.lost { self.lostCamera() }
+                if self.reference != input.reference { self.reference = input.reference }
+                self.update(input,routes,id)
+                if index % 10 == 0, let p = self.point, let q = input.reference {
+                    sum += distance(p,q)*0.0254
+                    pairs += 1
+                }
+                if self.working { break }
+            }
+        }
+    }
+
     @Published var traveled = 0.0
     var assisted = false
     var relativeStep: (Double,Double)?
     var compare: (([MagneticDTW.Fix]) -> Void)?
     func lostCamera() {
+        cameraLost = true
         guard assisted else { return }
         relativeStep = nil
         if moving || point != nil {
@@ -3044,6 +3184,13 @@ private final class Navigator: ObservableObject {
     }
 
     func stop() {
+        playback?.invalidate()
+        playback = nil
+        playing = false
+        reference = nil
+        cameraLost = false
+        do { try log?.flush() } catch { logStatus = "Ошибка сохранения теста" }
+        log = nil
         token = UUID()
         running = false
         motion.stopDeviceMotionUpdates()
@@ -3058,15 +3205,17 @@ private final class Navigator: ObservableObject {
         message = "Поиск остановлен"
     }
 
-    func start(site:String,folder:URL,image:UIImage) {
+    func start(site:String,folder:URL,image:UIImage,header:String? = nil,source:URL? = nil) {
         stop()
-        guard motion.isDeviceMotionAvailable && motion.isMagnetometerAvailable, let cg = image.cgImage else {
+        logStatus = ""
+        guard source != nil || (motion.isDeviceMotionAvailable && motion.isMagnetometerAvailable), let cg = image.cgImage else {
             message = "Нет карты или датчиков"; return
         }
         let d = UserDefaults.standard
         let origin = CGPoint(x:d.double(forKey:site+".ox"),y:d.double(forKey:site+".oy"))
         count = 0
         running = true
+        playing = source != nil
         let bodyWidth = PlanMask.widthCM
         message = "Проверяю проходы и строю граф…"
         let id = token
@@ -3078,6 +3227,15 @@ private final class Navigator: ObservableObject {
                 return
             }
             let grid = WalkGrid(w:map.w,h:map.h,pixels:map.clearance(bodyWidth),origin:origin)
+            let recording: (NavLog.Settings,[NavInput])?
+            do {
+                recording = try source.map { try NavLog.read($0,site:site,origin:origin,width:map.w,height:map.h) }
+            } catch {
+                DispatchQueue.main.async {
+                    if self.token == id { self.stop(); self.message = "Проверьте журнал и размеры плана" }
+                }
+                return
+            }
             let routes: [[MagneticDTW.Sample]]
             do {
                 var indexed = try MagneticIndex.load(folder:folder,site:site)
@@ -3099,28 +3257,55 @@ private final class Navigator: ObservableObject {
                 guard self.token == id else { return }
                 self.count = routes.count
                 guard !built.nodes.isEmpty else {
-                    self.running = false
+                    self.stop()
                     self.message = "Нет доступных маршрутов. Проверьте CSV и ширину проходов."
                     return
+                }
+                if let settings = recording?.0 {
+                    self.assisted = settings.assisted
+                    self.cm = settings.cm
                 }
                 self.graph = built
                 self.tracker = Tracker(graph:built,cameraMotion:self.assisted)
                 self.message = "Идите по записанному маршруту"
+                if let recording = recording {
+                    self.play(recording.1,routes,id)
+                    return
+                }
+                if let header = header {
+                    do {
+                        let settings = NavLog.Settings(site:site,assisted:self.assisted,cm:self.cm,origin:origin,width:map.w,height:map.h)
+                        let log = try NavLog(folder:folder,settings:settings,header:header)
+                        self.log = log
+                        self.lastLog = log.url
+                        UserDefaults.standard.set(log.url.lastPathComponent,forKey:site+".navTest")
+                    } catch { self.stop(); self.message = "Не удалось создать CSV теста"; return }
+                }
                 self.motion.deviceMotionUpdateInterval = 0.02
                 self.motion.startDeviceMotionUpdates(using:.xArbitraryCorrectedZVertical,to:.main) { [weak self] data,_ in
                     guard let self = self, self.token == id, let data = data else { return }
-                    self.update(data,routes,id)
+                    let g = data.gravity, a = data.userAcceleration, r = data.rotationRate
+                    let attitude = data.attitude, m = attitude.rotationMatrix, q = attitude.quaternion
+                    let b = data.magneticField.field
+                    let input = NavInput(timestamp:data.timestamp,gravity:SIMD3(g.x,g.y,g.z),
+                        acceleration:SIMD3(a.x,a.y,a.z),gyro:SIMD3(r.x,r.y,r.z),field:SIMD3(b.x,b.y,b.z),
+                        x:m.m21-m.m31,y:m.m22-m.m32,calibrated:data.magneticField.accuracy != .uncalibrated,
+                        reference:self.reference,delta:self.relativeStep.map { SIMD2($0.0,$0.1) },lost:self.cameraLost)
+                    self.relativeStep = nil
+                    self.cameraLost = false
+                    self.update(input,routes,id)
+                    do {
+                        try self.log?.record(input,angles:[attitude.roll,attitude.pitch,attitude.yaw],
+                            quaternion:[q.x,q.y,q.z,q.w],point:self.point)
+                    } catch { self.stop(); self.logStatus = "Ошибка записи теста" }
                 }
             }
         }
     }
 
-    private func update(_ data:CMDeviceMotion,_ routes:[[MagneticDTW.Sample]],_ id:UUID) {
-        let g = data.gravity, a = data.userAcceleration, r = data.rotationRate
-        let t = data.timestamp, m = data.attitude.rotationMatrix
-        let x = m.m21-m.m31, y = m.m22-m.m32
-        let gravity = SIMD3(g.x,g.y,g.z)
-        let acceleration = SIMD3(a.x,a.y,a.z), gyro = SIMD3(r.x,r.y,r.z)
+    private func update(_ data:NavInput,_ routes:[[MagneticDTW.Sample]],_ id:UUID) {
+        let g = data.gravity, gravity = g, acceleration = data.acceleration, gyro = data.gyro
+        let t = data.timestamp, x = data.x, y = data.y
         if bias.update(t,gyro,acceleration,gravity,idle:!moving && t-gait.step>1.15) {
             gait.ekf.recalibrated()
             if !calibrated { calibrated = true }
@@ -3131,8 +3316,7 @@ private final class Navigator: ObservableObject {
         let spin = sqrt(w.x*w.x+w.y*w.y+w.z*w.z)
         let lateral = sqrt(max(0,u.x*u.x+u.y*u.y+u.z*u.z-vertical*vertical))
         let peak = gait.update(t,vertical,rate,spin,hypot(x,y)>0.5 ? atan2(-y,x) : nil)
-        let delta = relativeStep
-        relativeStep = nil
+        let delta = data.delta.map { ($0.x,$0.y) }
         let accepted = assisted ? (delta == nil ? 0 : 1) : gate.observe(t,peak,lateral,spin)
         if t-lastWalk > 1.15 && moving {
             interval = []; moving = false; epoch += 1
@@ -3174,7 +3358,21 @@ private final class Navigator: ObservableObject {
                 DispatchQueue.main.async {
                     guard self.token == id else { return }
                     self.working = false
-                    guard self.epoch == generation, self.moving, self.replay.count <= 12 else { return }
+                    let valid = self.epoch == generation && self.moving && self.replay.count <= 12
+                    if let log = self.log {
+                        func meters(_ p:CGPoint?) -> Double? {
+                            guard let p = p, let q = data.reference else { return nil }
+                            return distance(p,q)*0.0254
+                        }
+                        let decision = !valid ? "stale" : corrected.rejected ? "path_conflict_or_pending" :
+                            corrected.accepted != nil ? "accepted" : fixes.isEmpty ? "no_match" : "unconfirmed"
+                        let event = NavEvent(timestamp:t,candidates:fixes.map { $0.point },
+                            accepted:valid ? corrected.accepted?.point : nil,filtered:valid ? corrected.position : nil,
+                            reference:data.reference,decision:decision,rawMeters:fixes.count == 1 ? meters(fixes.first?.point) : nil,
+                            filteredMeters:valid ? meters(corrected.position) : nil)
+                        do { try log.append(event) } catch { self.logStatus = "Ошибка журнала DTW" }
+                    }
+                    guard valid else { return }
                     evaluate?(fixes)
                     self.tracker = corrected
                     for (angle,stride) in self.replay { self.tracker?.advance(angle,stride) }
@@ -3207,11 +3405,11 @@ private final class Navigator: ObservableObject {
         }
         guard moving, t-lastSample >= 0.19 else { return }
         lastSample = t
-        guard data.magneticField.accuracy != .uncalibrated else {
+        guard data.calibrated else {
             interval = []; window = []; epoch += 1
             message = "Ожидаю калибровку компаса"; return
         }
-        let b = data.magneticField.field
+        let b = data.field
         let sample = MagneticDTW.features(b.x,b.y,b.z,g.x,g.y,g.z)
         if sample.x > 1 && sample.y.isFinite { interval.append(sample) }
 
@@ -3464,7 +3662,7 @@ private struct NavigationPanel: View {
     private func map(_ image:UIImage) -> some View {
         let tracking = follow && locator.point != nil
         let span = min(40,max(3,meters/pinch))
-        return MovingPlan(image:image,reference:test.reference,
+        return MovingPlan(image:image,reference:locator.reference,
                           setupStart:setup ? startPixel : nil,setupEnd:setup ? toward : nil,coverage:coverage,graph:locator.graph,goal:locator.goal,line:locator.line,
                           position:locator.point,following:tracking,meters:span,focus:locator.point ?? .zero) { target in
             if setup {
@@ -3519,7 +3717,7 @@ private struct NavigationPanel: View {
                 map(image)
                 if locator.running {
                     HStack {
-                        Text(mode == 2 ? String(format:"Путь %.1f м",locator.traveled) : "Шаги · \(locator.steps)")
+                        Text(locator.assisted ? String(format:"Путь %.1f м",locator.traveled) : "Шаги · \(locator.steps)")
                         Spacer()
                         Button(coverage ? "Скрыть покрытие" : "Покрытие базы") {
                             coverage.toggle()
@@ -3551,11 +3749,24 @@ private struct NavigationPanel: View {
                     Label(locator.point == nil ? "Поиск" : (locator.strong ? "Уверенная привязка" : "Приблизительно"),
                           systemImage:"circle.fill")
                         .foregroundColor(locator.point == nil ? .red : (locator.strong ? .green : .orange))
-                    if testing { Text("Зелёный • ARKit    Синий • навигация").font(.caption) }
+                    if testing || locator.playing { Text("Зелёный • ARKit    Синий • навигация").font(.caption) }
                     else { Text(locator.calibrated ? "Смещения датчиков учтены" : "Для калибровки замрите на 3 секунды")
                         .font(.caption) }
                 }
                 Text(locator.message).font(.headline)
+                if !locator.logStatus.isEmpty { Text(locator.logStatus).foregroundColor(.red) }
+                if locator.playing { Text("Повтор по текущей базе · до 4×") }
+                if !locator.running, let file = locator.lastLog {
+                    HStack {
+                        Button("Повторить тест") {
+                            test.report = ""
+                            locator.compare = { _ in }
+                            locator.start(site:recorder.siteName,folder:file.deletingLastPathComponent(),image:image,source:file)
+                        }
+                        ShareLink("CSV",item:file.deletingPathExtension().appendingPathExtension("csv"))
+                        ShareLink("Журнал",item:file)
+                    }.buttonStyle(.bordered)
+                }
                 if !test.raw.isEmpty { Text(test.raw).font(.caption) }
                 if !test.status.isEmpty { Text(test.status).font(.caption.bold()) }
                 if !locator.running && !test.report.isEmpty { Text(test.report).font(.footnote).textSelection(.enabled) }
@@ -3570,7 +3781,7 @@ private struct NavigationPanel: View {
                         if !testing { test.status = ""; test.report = "" }
                         locator.assisted = mode == 2
                         locator.compare = testing ? test.evaluator() : nil
-                        coverage = false; follow = !testing; locator.start(site:recorder.siteName,folder:recorder.siteFile("plan.png").deletingLastPathComponent(),image:image)
+                        coverage = false; follow = !testing; locator.start(site:recorder.siteName,folder:recorder.siteFile("plan.png").deletingLastPathComponent(),image:image,header:testing ? recorder.navigationHeader() : nil)
                         if !locator.running { test.finish() }
                     }
                 }.buttonStyle(.borderedProminent).disabled(setup && toward == nil)
@@ -3582,12 +3793,14 @@ private struct NavigationPanel: View {
             }
         }.multilineTextAlignment(.center).padding()
         .onAppear {
+            locator.findLog(recorder.siteName)
             startPixel = nil; toward = nil
             image = UIImage(contentsOfFile:recorder.siteFile("plan.png").path)
         }
         .onReceive(tick) { _ in
-            if locator.running && testing {
+            if locator.running && testing && !locator.playing {
                 test.sample(locator)
+                locator.reference = test.reference
                 locator.compare = test.evaluator()
             }
         }
