@@ -2972,66 +2972,147 @@ private final class Navigator: ObservableObject {
     }
 }
 
+private struct MapCamera {
+    let origin: CGPoint
+    let scale: CGFloat
+    let rect: CGRect
+
+    init(size:CGSize, plan:CGSize, origin:CGPoint, focus:CGPoint?, meters:CGFloat) {
+        self.origin = origin
+        let fit = min(size.width/plan.width,size.height/plan.height)
+        let k = max(0.0001,fit,focus == nil ? 0 : size.width/(meters*39.37))
+        scale = k
+        let p = focus ?? CGPoint(x:origin.x+plan.width/2,y:origin.y+plan.height/2)
+        rect = CGRect(x:size.width/2-(p.x-origin.x)*k,y:size.height/2-(p.y-origin.y)*k,
+                      width:plan.width*k,height:plan.height*k)
+    }
+    func screen(_ p:CGPoint) -> CGPoint {
+        CGPoint(x:rect.minX+(p.x-origin.x)*scale,y:rect.minY+(p.y-origin.y)*scale)
+    }
+    func world(_ p:CGPoint) -> CGPoint {
+        CGPoint(x:origin.x+(p.x-rect.minX)/scale,y:origin.y+(p.y-rect.minY)/scale)
+    }
+}
+
+// Interpolate the camera only. Sensor updates and route calculations stay discrete.
+private struct MovingPlan: View, Animatable {
+    let image: UIImage
+    let graph: RouteGraph?
+    let goal: CGPoint?
+    let line: [CGPoint]
+    let position: CGPoint?
+    let following: Bool
+    let meters: CGFloat
+    var focus: CGPoint
+    let select: (CGPoint) -> Void
+
+    var animatableData: AnimatablePair<CGFloat,CGFloat> {
+        get { AnimatablePair(focus.x,focus.y) }
+        set { focus = CGPoint(x:newValue.first,y:newValue.second) }
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let camera = MapCamera(size:proxy.size,plan:image.size,origin:graph?.grid.origin ?? .zero,
+                                   focus:following ? focus : nil,meters:meters)
+            Canvas { context,size in
+                context.draw(Image(uiImage:image),in:camera.rect)
+                if let graph = graph {
+                    var network = Path()
+                    let bounds = CGRect(origin:.zero,size:size).insetBy(dx:-3,dy:-3)
+                    for i in graph.nodes.indices {
+                        let a = camera.screen(graph.nodes[i])
+                        for j in graph.edges[i] where j > i {
+                            let b = camera.screen(graph.nodes[j])
+                            let box = CGRect(x:min(a.x,b.x),y:min(a.y,b.y),
+                                             width:abs(a.x-b.x)+1,height:abs(a.y-b.y)+1)
+                            if bounds.intersects(box) {
+                                network.move(to:a)
+                                network.addLine(to:b)
+                            }
+                        }
+                    }
+                    context.stroke(network,with:.color(.teal.opacity(0.5)),lineWidth:2)
+                    var path = Path()
+                    path.addLines(line.map { camera.screen($0) })
+                    context.stroke(path,with:.color(.orange),style:StrokeStyle(lineWidth:4,lineCap:.round,lineJoin:.round))
+                    if let goal = goal {
+                        let p = camera.screen(goal)
+                        context.fill(Path(ellipseIn:CGRect(x:p.x-6,y:p.y-6,width:12,height:12)),with:.color(.red))
+                    }
+                }
+                if let position = position {
+                    let p = following ? CGPoint(x:size.width/2,y:size.height/2) : camera.screen(position)
+                    let dot = CGRect(x:p.x-8,y:p.y-8,width:16,height:16)
+                    context.fill(Path(ellipseIn:dot.insetBy(dx:-7,dy:-7)),with:.color(.blue.opacity(0.20)))
+                    context.fill(Path(ellipseIn:dot),with:.color(.blue))
+                    context.stroke(Path(ellipseIn:dot),with:.color(.white),lineWidth:3)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { p in
+                if camera.rect.contains(p) { select(camera.world(p)) }
+            }
+        }
+        .background(Color.secondary.opacity(0.10))
+        .clipShape(RoundedRectangle(cornerRadius:14))
+    }
+}
+
 private struct NavigationPanel: View {
+    @State private var follow = true
+    @State private var meters: CGFloat = 10
+    @GestureState private var pinch: CGFloat = 1
+
+    private func map(_ image:UIImage) -> some View {
+        let tracking = follow && locator.point != nil
+        let span = min(40,max(3,meters/pinch))
+        return MovingPlan(image:image,graph:locator.graph,goal:locator.goal,line:locator.line,
+                          position:locator.point,following:tracking,meters:span,focus:locator.point ?? .zero) { target in
+            guard let graph = locator.graph, let i = graph.nearest(target,limit:48) else { return }
+            locator.goal = graph.nodes[i]
+            locator.route()
+        }
+        .animation(.easeOut(duration:0.28),value:locator.point)
+        .id(tracking)
+        .simultaneousGesture(MagnificationGesture()
+            .updating($pinch) { value,state,_ in if tracking { state = value } }
+            .onEnded { value in if tracking { meters = min(40,max(3,meters/value)) } })
+        .overlay(alignment:.topTrailing) {
+            if tracking {
+                VStack(spacing:0) {
+                    Button { meters = max(3,meters/1.5) } label: {
+                        Image(systemName:"plus").frame(width:44,height:44)
+                    }.accessibilityLabel("Приблизить")
+                    Divider().frame(width:32)
+                    Button { meters = min(40,meters*1.5) } label: {
+                        Image(systemName:"minus").frame(width:44,height:44)
+                    }.accessibilityLabel("Отдалить")
+                }.background(.regularMaterial,in:RoundedRectangle(cornerRadius:12)).padding(8)
+            }
+        }
+    }
+
     @ObservedObject var recorder: LidarMagRecorder
     @StateObject private var locator = Navigator()
     @AppStorage("navigation.bodyWidthCM") private var bodyWidth = 45
     @State private var image: UIImage?
     @Environment(\.scenePhase) private var phase
     var body: some View {
-        VStack(spacing:16) {
-            Text("Навигация").font(.title2.bold())
-            Text(recorder.siteName).font(.headline)
+        VStack(spacing:10) {
+            HStack {
+                Text("Навигация").font(.title2.bold())
+                Spacer()
+                Text(recorder.siteName).font(.headline).lineLimit(1)
+            }
             if let image = image {
-                Canvas { context,size in
-                    let scale = min(size.width/image.size.width,size.height/image.size.height)
-                    let w = image.size.width*scale, h = image.size.height*scale
-                    let rect = CGRect(x:(size.width-w)/2,y:(size.height-h)/2,width:w,height:h)
-                    context.draw(Image(uiImage:image),in:rect)
-                    if let graph = locator.graph {
-                        func screen(_ p:CGPoint) -> CGPoint {
-                            CGPoint(x:rect.minX+(p.x-graph.grid.origin.x)*scale,
-                                    y:rect.minY+(p.y-graph.grid.origin.y)*scale)
-                        }
-                        var network = Path()
-                        for i in graph.nodes.indices {
-                            for j in graph.edges[i] where j > i {
-                                network.move(to:screen(graph.nodes[i]))
-                                network.addLine(to:screen(graph.nodes[j]))
-                            }
-                        }
-                        context.stroke(network,with:.color(.teal.opacity(0.5)),lineWidth:2)
-                        var path = Path()
-                        path.addLines(locator.line.map(screen))
-                        context.stroke(path,with:.color(.orange),lineWidth:4)
-                        if let target = locator.goal {
-                            let p = screen(target)
-                            context.fill(Path(ellipseIn:CGRect(x:p.x-6,y:p.y-6,width:12,height:12)),with:.color(.red))
-                        }
-                    }
-                    if let p = locator.point {
-                        let d = UserDefaults.standard
-                        let x = p.x-CGFloat(d.double(forKey:recorder.siteName+".ox"))
-                        let y = p.y-CGFloat(d.double(forKey:recorder.siteName+".oy"))
-                        let dot = CGRect(x:rect.minX+x*scale-8,y:rect.minY+y*scale-8,width:16,height:16)
-                        context.fill(Path(ellipseIn:dot),with:.color(.blue))
-                        context.stroke(Path(ellipseIn:dot),with:.color(.white),lineWidth:3)
-                    }
+                if locator.running {
+                    Picker("Вид карты",selection:$follow) {
+                        Text("Весь план").tag(false)
+                        Text("За мной").tag(true)
+                    }.pickerStyle(.segmented)
                 }
-                .overlay {
-                    GeometryReader { proxy in
-                        Color.clear.contentShape(Rectangle()).onTapGesture { p in
-                            guard let graph = locator.graph else { return }
-                            let size = proxy.size
-                            let k = min(size.width/image.size.width,size.height/image.size.height)
-                            let x = (p.x-size.width/2)/k+image.size.width/2
-                            let y = (p.y-size.height/2)/k+image.size.height/2
-                            let target = CGPoint(x:x+graph.grid.origin.x,y:y+graph.grid.origin.y)
-                            locator.goal = graph.nearest(target,limit:48).map { graph.nodes[$0] }
-                            locator.route()
-                        }
-                    }
-                }
+                map(image)
                 if locator.running {
                     Text("Шаги · \(locator.steps)   Узлы · \(locator.graph?.nodes.count ?? 0)")
                     Text(locator.goal == nil ? "Коснитесь линии графа для выбора цели" :
@@ -3052,7 +3133,7 @@ private struct NavigationPanel: View {
                 Text("Маршрутов в базе · \(locator.count)").font(.caption)
                 Button(locator.running ? "Остановить" : "Определить положение") {
                     if locator.running { locator.stop() }
-                    else { locator.start(site:recorder.siteName,folder:recorder.siteFile("plan.png").deletingLastPathComponent(),image:image) }
+                    else { follow = true; locator.start(site:recorder.siteName,folder:recorder.siteFile("plan.png").deletingLastPathComponent(),image:image) }
                 }.buttonStyle(.borderedProminent)
                 Text("Экспериментально. Держите телефон перед собой. Используйте маршруты с общей привязкой к плану.")
                     .font(.caption).foregroundColor(.secondary)
