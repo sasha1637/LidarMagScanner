@@ -500,6 +500,14 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         let url = docsDir().appendingPathComponent(baseName + ".csv")
         do {
             try csvString.write(to: url, atomically: true, encoding: .utf8)
+            let site = siteName
+            DispatchQueue.global(qos:.utility).async {
+                do {
+                    _ = try MagneticIndex.load(folder:url.deletingLastPathComponent(),site:site,only:url)
+                } catch {
+                    DispatchQueue.main.async { self.mapStatus = "CSV сохранён. Повтор импорта при запуске навигации" }
+                }
+            }
             DispatchQueue.main.async {
                 self.fileURL = url
                 self.exportURLs.insert(url, at: 0)
@@ -2051,10 +2059,13 @@ struct ContentView: View {
     }
 }
 
-// Per-site derived index. CSV remains the source of truth, including deletions.
+// Persistent site library. Missing source files never remove imported samples.
 private enum MagneticIndex {
     enum Failure: Error { case sqlite }
-    static func load(folder:URL, site:String) throws -> [[MagneticDTW.Sample]] {
+    private static let lock = NSLock()
+    static func load(folder:URL, site:String, only:URL? = nil) throws -> [[MagneticDTW.Sample]] {
+        lock.lock()
+        defer { lock.unlock() }
         let files = try FileManager.default.contentsOfDirectory(at:folder,
             includingPropertiesForKeys:[.contentModificationDateKey,.fileSizeKey])
         let path = folder.appendingPathComponent("site_\(site).mag.sqlite").path
@@ -2079,7 +2090,7 @@ private enum MagneticIndex {
             """)
         let mark = try statement("INSERT INTO current VALUES(?,?,?)")
         defer { sqlite3_finalize(mark) }
-        for file in files where file.pathExtension.lowercased()=="csv" {
+        for file in files where file.pathExtension.lowercased()=="csv" && (only == nil || only?.lastPathComponent == file.lastPathComponent) {
             let info = try file.resourceValues(forKeys:[.contentModificationDateKey,.fileSizeKey])
             guard let date = info.contentModificationDate, let size = info.fileSize else { throw Failure.sqlite }
             guard sqlite3_bind_text(mark,1,file.lastPathComponent,-1,unsafeBitCast(-1,to:sqlite3_destructor_type.self)) == SQLITE_OK,
@@ -2088,11 +2099,10 @@ private enum MagneticIndex {
                   sqlite3_step(mark) == SQLITE_DONE else { throw Failure.sqlite }
             sqlite3_reset(mark)
         }
-        try run("""
-            DELETE FROM routes WHERE NOT EXISTS (SELECT 1 FROM current c WHERE c.name=routes.name
-                AND c.modified=routes.modified AND c.bytes=routes.bytes);
+        let pending = try statement("""
+            SELECT name FROM current c WHERE NOT EXISTS
+            (SELECT 1 FROM routes r WHERE r.name=c.name AND r.modified=c.modified AND r.bytes=c.bytes)
             """)
-        let pending = try statement("SELECT name FROM current EXCEPT SELECT name FROM routes")
         defer { sqlite3_finalize(pending) }
         var names = [String]()
         var code = sqlite3_step(pending)
@@ -2101,7 +2111,7 @@ private enum MagneticIndex {
             code = sqlite3_step(pending)
         }
         guard code == SQLITE_DONE else { throw Failure.sqlite }
-        let add = try statement("INSERT INTO routes(name,modified,bytes) SELECT * FROM current WHERE name=?")
+        let add = try statement("INSERT OR REPLACE INTO routes(name,modified,bytes) SELECT * FROM current WHERE name=?")
         defer { sqlite3_finalize(add) }
         let insert = try statement("INSERT INTO samples VALUES(?,?,?,?,?,?)")
         defer { sqlite3_finalize(insert) }
@@ -2124,6 +2134,7 @@ private enum MagneticIndex {
             }
         }
         try run("COMMIT")
+        if only != nil { return [] }
         let read = try statement("SELECT route,x,y,field_uT,inclination_deg FROM samples ORDER BY route,seq")
         defer { sqlite3_finalize(read) }
         var routes = [[MagneticDTW.Sample]](), last:Int64?
@@ -2214,6 +2225,32 @@ private enum MagneticDTW {
         let point: CGPoint
         let course: Double
         let error: Double
+        var residual = SIMD2<Double>.zero
+    }
+
+    // Coarse stage for large libraries. Compare nine samples in both directions,
+    // then run full DTW around each of the strongest starts per route and speed.
+    static func shortlist(_ query:[SIMD2<Double>],_ route:[Sample],_ span:Int) -> [Int] {
+        let end = route.count-span
+        if end < 80 { return Array(0...end) }
+        let qi = (0...8).map { $0*(query.count-1)/8 }
+        let ri = (0...8).map { $0*(span-1)/8 }
+        var rank = [(Int,Double)]()
+        for start in stride(from:0,through:end,by:3) {
+            var f = 0.0, b = 0.0
+            for k in 0...8 {
+                let a = route[start+ri[k]].field
+                let d = a-query[qi[k]], r = a-query[qi[8-k]]
+                f += abs(d.x)+abs(d.y)
+                b += abs(r.x)+abs(r.y)
+            }
+            rank.append((start,min(f,b)))
+        }
+        var result = Set<Int>()
+        for (i,_) in rank.sorted(by:{ $0.1<$1.1 }).prefix(10) {
+            for j in max(0,i-2)...min(end,i+2) { result.insert(j) }
+        }
+        return result.sorted()
     }
 
     // Weight channels by variation above a noise floor (µT, degrees).
@@ -2255,11 +2292,13 @@ private enum MagneticDTW {
         var candidates = [Fix]()
         var ref = q
         var prev = [Double](repeating:.infinity,count:n+1), row = prev
+        let large = routes.reduce(0) { $0+$1.count } > 12000
         // Compare the same signature at three walking speeds in both directions.
         for route in routes {
             for span in [n,n-n/4,n+n/4] where route.count >= span {
                 let ratio = Double(span-1)/Double(n-1)
-                for start in 0...(route.count-span) {
+                let starts = large && prior == nil ? shortlist(query,route,span) : Array(0...(route.count-span))
+                for start in starts {
                     if let p = prior, distance(route[start].point,p)>80,
                        distance(route[start+span-1].point,p)>80 { continue }
                     var level = SIMD2<Double>.zero, instability = 0.0
@@ -2310,7 +2349,7 @@ private enum MagneticDTW {
                         if rejected { continue }
                         let error = prev[n]/Double(n)+penalty
                         guard error < 0.65 else { continue }
-                        candidates.append(Fix(point:p,course:atan2(p.y-a.y,p.x-a.x),error:error))
+                        candidates.append(Fix(point:p,course:atan2(p.y-a.y,p.x-a.x),error:error,residual:delta))
                     }
                 }
             }
@@ -2576,6 +2615,7 @@ private struct PedestrianFilter {
     struct Particle { var p: CGPoint; var angle: Double }
     let grid: WalkGrid
     var network: RouteGraph? = nil
+    var cameraMotion = false
     var cloud = [Particle]()
     var position: CGPoint?
     var previousHeading = 0.0
@@ -2587,8 +2627,9 @@ private struct PedestrianFilter {
         age += 1
         let turn = heading-previousHeading
         cloud = cloud.compactMap { item in
-            let angle = item.angle+turn+Double.random(in:-0.09...0.09)
-            let length = stride*Double.random(in:0.83...1.17)
+            let spread = cameraMotion ? 0.012 : 0.09
+            let angle = item.angle+turn+Double.random(in:(-spread)...spread)
+            let length = stride*(cameraMotion ? Double.random(in:0.985...1.015) : Double.random(in:0.83...1.17))
             let p = CGPoint(x:item.p.x+length*cos(angle),y:item.p.y+length*sin(angle))
             return grid.clear(item.p,p) ? Particle(p:p,angle:angle) : nil
         }
@@ -2612,9 +2653,10 @@ private struct PedestrianFilter {
             }
         } else {
             for i in 0..<360 {
-                let a = fix.course+Double.random(in:-0.55...0.55)
+                let spread = cameraMotion ? 0.22 : 0.55
+                let a = fix.course+Double.random(in:(-spread)...spread)
                 let p = CGPoint(x:fix.point.x+Double.random(in:-10...10),y:fix.point.y+Double.random(in:-10...10))
-                cloud.append(Particle(p:grid.clear(fix.point,p) ? p : fix.point,angle:i%5 == 0 ? Double.random(in:-3.14...3.14) : a))
+                cloud.append(Particle(p:grid.clear(fix.point,p) ? p : fix.point,angle:!cameraMotion && i%5 == 0 ? Double.random(in:-3.14...3.14) : a))
             }
         }
         previousHeading = heading; age = 0
@@ -2660,6 +2702,31 @@ private struct RouteGraph {
     var nodes = [CGPoint]()
     var edges = [Set<Int>]()
     let grid: WalkGrid
+    var tiles = [(CGPoint,Int)]()
+    var coverage = [Int:Int]()
+    mutating func measure(_ routes:[[MagneticDTW.Sample]]) {
+        // One visit per recording, regardless of time spent standing still.
+        for route in routes {
+            var seen = Set<Int>()
+            for sample in route {
+                let p = sample.point
+                guard grid.clear(p,p) else { continue }
+                let x = Int(p.x-grid.origin.x)/24, y = Int(p.y-grid.origin.y)/24
+                seen.insert(y*grid.w+x)
+            }
+            for k in seen { coverage[k,default:0] += 1 }
+        }
+        tiles = []
+        for y in stride(from:0,to:grid.h,by:24) {
+            for x in stride(from:0,to:grid.w,by:24) {
+                let key = (y/24)*grid.w+x/24
+                let cx = min(grid.w-1,x+12), cy = min(grid.h-1,y+12)
+                if coverage[key] != nil || grid.pixels[cy*grid.w+cx]>=245 {
+                    tiles.append((CGPoint(x:grid.origin.x+CGFloat(x),y:grid.origin.y+CGFloat(y)),coverage[key] ?? 0))
+                }
+            }
+        }
+    }
     var buckets = [SIMD2<Int>:[Int]]()
     func cell(_ p:CGPoint) -> SIMD2<Int> { SIMD2(Int(floor(p.x/40)),Int(floor(p.y/40))) }
     func support(_ p:CGPoint,_ angle:Double) -> Double {
@@ -2682,9 +2749,15 @@ private struct RouteGraph {
     }
     func nearest(_ p:CGPoint, limit:Double) -> Int? {
         var best = limit, index:Int?
-        for i in nodes.indices {
-            let d = distance(nodes[i],p)
-            if d < best && grid.clear(nodes[i],p) { best = d; index = i }
+        let c = cell(p), radius = Int(ceil(limit/40))
+        for dx in -radius...radius {
+            for dy in -radius...radius {
+                guard let ids = buckets[SIMD2(c.x+dx,c.y+dy)] else { continue }
+                for i in ids {
+                    let d = distance(nodes[i],p)
+                    if d < best && grid.clear(nodes[i],p) { best = d; index = i }
+                }
+            }
         }
         return index
     }
@@ -2745,6 +2818,7 @@ private struct Tracker {
         var misses = 0
     }
     let graph: RouteGraph
+    var cameraMotion = false
     var tracks = [Track]()
     var ambiguous = false
     var position: CGPoint? {
@@ -2772,15 +2846,47 @@ private struct Tracker {
                 tracks[i].misses += 1
             }
         }
-        tracks.removeAll { $0.misses >= 3 && (!fixes.isEmpty || $0.hits < 2) }
+        tracks.removeAll { $0.misses >= 7 || ($0.misses >= 3 && (!fixes.isEmpty || $0.hits < 2)) }
         for j in fixes.indices where !used.contains(j) && tracks.count < 5 {
-            var f = PedestrianFilter(grid:graph.grid,network:graph)
+            var f = PedestrianFilter(grid:graph.grid,network:graph,cameraMotion:cameraMotion)
             if f.correct(fixes[j],yaw) { tracks.append(Track(filter:f)) }
         }
     }
 }
 
+private struct RelativeMotion {
+    var anchor: CGPoint?
+    var last = 0.0
+    var zero: Double?
+    mutating func consume(_ p:CGPoint,_ t:Double) -> (Double,Double)? {
+        defer { last = t }
+        guard let a = anchor, t-last < 0.55, t>last else { anchor = p; return nil }
+        let length = distance(p,a)
+        guard length >= 0.24 else { return nil }
+        anchor = p
+        guard length <= 1.1 else { return nil }
+        let direction: Double = atan2(Double(p.y-a.y),Double(p.x-a.x))
+        if zero == nil { zero = direction }
+        let delta = direction-(zero ?? direction)
+        return (atan2(sin(delta),cos(delta)),length*39.37007874)
+    }
+}
+
 private final class Navigator: ObservableObject {
+    @Published var traveled = 0.0
+    var assisted = false
+    var relativeStep: (Double,Double)?
+    var compare: (([MagneticDTW.Fix]) -> Void)?
+    func lostCamera() {
+        guard assisted else { return }
+        relativeStep = nil
+        if moving || point != nil {
+            moving = false; epoch += 1; interval = []; window = []
+            point = nil; strong = false; tracker?.tracks = []; route()
+        }
+        message = "Жду привязку камеры"
+    }
+
     @Published var running = false
     @Published var message = "Выберите длину шага и начните движение"
     @Published var point: CGPoint?
@@ -2792,6 +2898,8 @@ private final class Navigator: ObservableObject {
     @Published var line = [CGPoint]()
     @Published var calibrated = false
     @Published var strong = false
+    private var correction = SIMD2<Double>.zero
+    private var searches = 0
     private var tracker: Tracker?
     private var bias = StaticBias()
     private var gate = StepGate()
@@ -2821,6 +2929,8 @@ private final class Navigator: ObservableObject {
         running = false
         motion.stopDeviceMotionUpdates()
         interval = []; window = []; gait = Gait(); steps = 0
+        relativeStep = nil; traveled = 0
+        correction = .zero; searches = 0
         bias = StaticBias(); gate = StepGate(); lastWalk = -10; replay = []
         calibrated = false; strong = false
         graph = nil; tracker = nil; point = nil; goal = nil; line = []
@@ -2864,6 +2974,7 @@ private final class Navigator: ObservableObject {
             }
             var network = RouteGraph(grid:grid)
             for r in routes { network.add(r) }
+            network.measure(routes)
             let built = network
             DispatchQueue.main.async {
                 guard self.token == id else { return }
@@ -2874,7 +2985,7 @@ private final class Navigator: ObservableObject {
                     return
                 }
                 self.graph = built
-                self.tracker = Tracker(graph:built)
+                self.tracker = Tracker(graph:built,cameraMotion:self.assisted)
                 self.message = "Идите по записанному маршруту"
                 self.motion.deviceMotionUpdateInterval = 0.02
                 self.motion.startDeviceMotionUpdates(using:.xArbitraryCorrectedZVertical,to:.main) { [weak self] data,_ in
@@ -2901,7 +3012,9 @@ private final class Navigator: ObservableObject {
         let spin = sqrt(w.x*w.x+w.y*w.y+w.z*w.z)
         let lateral = sqrt(max(0,u.x*u.x+u.y*u.y+u.z*u.z-vertical*vertical))
         let peak = gait.update(t,vertical,rate,spin,hypot(x,y)>0.5 ? atan2(-y,x) : nil)
-        let accepted = gate.observe(t,peak,lateral,spin)
+        let delta = relativeStep
+        relativeStep = nil
+        let accepted = assisted ? (delta == nil ? 0 : 1) : gate.observe(t,peak,lateral,spin)
         if t-lastWalk > 1.15 && moving {
             interval = []; moving = false; epoch += 1
             message = "Стоим · позиция зафиксирована"
@@ -2912,9 +3025,11 @@ private final class Navigator: ObservableObject {
             samples += interval.count
             interval = []
             if window.count > 75 { window.removeFirst(window.count-75) }
-            steps += accepted
+            if !assisted { steps += accepted }
             moving = true
-            let yaw = gait.heading, length = Double(cm)*gait.ekf.scale/2.54
+            let yaw = delta?.0 ?? gait.heading
+            let length = delta?.1 ?? (Double(cm)*gait.ekf.scale/2.54)
+            traveled += length*0.0254*Double(accepted)
             for _ in 0..<accepted {
                 tracker?.advance(yaw,length)
                 if working { replay.append((yaw,length)) }
@@ -2923,12 +3038,14 @@ private final class Navigator: ObservableObject {
             point = tracker?.position
             strong = tracker?.strong ?? false
             route()
-            message = point == nil ? "Поиск · окно \(size/5) с" : "Движение по шагам"
+            message = point == nil ? "Поиск · окно \(size/5) с" : (assisted ? "Движение по ARKit" : "Движение по шагам")
             guard !working, window.count >= size, samples >= nextSearch, let snapshot = tracker else { return }
-            let query = Array(window.suffix(size)), generation = epoch
+            let query = window.suffix(size).map { $0 + correction }, generation = epoch
             let grid = snapshot.graph.grid
             // Periodic global search allows recovery from a wrong aisle.
-            let prior = strong && (samples / 5) % 6 != 0 ? point : nil
+            searches += 1
+            let prior = compare == nil && strong && searches % 5 != 0 ? point : nil
+            let evaluate = compare
             working = true; replay = []; nextSearch = samples+5
             queue.async {
                 let fixes = MagneticDTW.matches(query,in:routes,grid:grid,prior:prior)
@@ -2939,17 +3056,24 @@ private final class Navigator: ObservableObject {
                     guard self.token == id else { return }
                     self.working = false
                     guard self.epoch == generation, self.moving, self.replay.count <= 12 else { return }
+                    evaluate?(fixes)
                     self.tracker = corrected
                     for (angle,stride) in self.replay { self.tracker?.advance(angle,stride) }
                     self.point = self.tracker?.position
                     self.strong = self.tracker?.strong ?? false
                     self.route()
-                    if fixes.count == 1, let f = fixes.first, self.strong, self.replay.isEmpty {
+                    // Estimate residual differences against the reference phone only
+                    // from confirmed, unambiguous global matches. Session-local.
+                    if prior == nil, fixes.count == 1, let f = fixes.first, self.strong, f.error < 0.22 {
+                        let adjusted = self.correction + f.residual*0.2
+                        self.correction = SIMD2(min(8,max(-8,adjusted.x)),min(5,max(-5,adjusted.y)))
+                    }
+                    if !self.assisted, fixes.count == 1, let f = fixes.first, self.strong, self.replay.isEmpty {
                         self.gait.ekf.observe(f,step:self.steps,nominal:Double(self.cm)/2.54,grid:grid)
                     }
                     if fixes.count != 1 {
                         let longest = routes.map(\.count).max() ?? 25
-                        self.size = min(75,longest,self.size+25)
+                        self.size = self.size >= min(75,longest) && fixes.isEmpty ? 25 : min(75,longest,self.size+25)
                         self.message = fixes.isEmpty ? "Нет совпадения · окно \(self.size/5) с" :
                             "Вариантов · \(fixes.count) · окно \(self.size/5) с"
                     } else {
@@ -2997,6 +3121,8 @@ private struct MapCamera {
 // Interpolate the camera only. Sensor updates and route calculations stay discrete.
 private struct MovingPlan: View, Animatable {
     let image: UIImage
+    let reference: CGPoint?
+    let coverage: Bool
     let graph: RouteGraph?
     let goal: CGPoint?
     let line: [CGPoint]
@@ -3018,6 +3144,17 @@ private struct MovingPlan: View, Animatable {
             Canvas { context,size in
                 context.draw(Image(uiImage:image),in:camera.rect)
                 if let graph = graph {
+                    if coverage {
+                        for tile in graph.tiles {
+                            let corner = camera.screen(tile.0)
+                            let side = 24*camera.scale
+                            let rect = CGRect(x:corner.x,y:corner.y,width:side,height:side)
+                            if rect.intersects(CGRect(origin:.zero,size:size)) {
+                                let color:Color = tile.1 == 0 ? .red : (tile.1 == 1 ? .orange : .green)
+                                context.fill(Path(rect.intersection(camera.rect)),with:.color(color.opacity(0.42)))
+                            }
+                        }
+                    }
                     var network = Path()
                     let bounds = CGRect(origin:.zero,size:size).insetBy(dx:-3,dy:-3)
                     for i in graph.nodes.indices {
@@ -3041,6 +3178,17 @@ private struct MovingPlan: View, Animatable {
                         context.fill(Path(ellipseIn:CGRect(x:p.x-6,y:p.y-6,width:12,height:12)),with:.color(.red))
                     }
                 }
+                if let ref = reference {
+                    let a = camera.screen(ref)
+                    if let position = position {
+                        var connector = Path()
+                        connector.move(to:a)
+                        connector.addLine(to:camera.screen(following ? focus : position))
+                        context.stroke(connector,with:.color(.red),lineWidth:2)
+                    }
+                    let ring = CGRect(x:a.x-11,y:a.y-11,width:22,height:22)
+                    context.stroke(Path(ellipseIn:ring),with:.color(.green),lineWidth:4)
+                }
                 if let position = position {
                     let p = following ? CGPoint(x:size.width/2,y:size.height/2) : camera.screen(position)
                     let dot = CGRect(x:p.x-8,y:p.y-8,width:16,height:16)
@@ -3059,7 +3207,107 @@ private struct MovingPlan: View, Animatable {
     }
 }
 
+// Absolute AR coordinates are reserved for evaluation. Assisted mode shares only changes in motion.
+private final class FieldTest: ObservableObject {
+    @Published var reference: CGPoint?
+    @Published var raw = ""
+    private var relative = RelativeMotion()
+    private var matches = 0, failed = 0, rejected = 0
+    private var rawSum = 0.0
+    func evaluator() -> ([MagneticDTW.Fix]) -> Void {
+        let expected = reference
+        return { [weak self] fixes in
+            guard let self = self, let p = expected else { return }
+            guard fixes.count == 1, let f = fixes.first else {
+                self.rejected += 1
+                self.raw = "DTW • нет однозначной точки"
+                return
+            }
+            let error = distance(p,f.point)*0.0254
+            self.matches += 1; self.rawSum += error
+            if error > 2 { self.failed += 1 }
+            self.raw = String(format:"DTW до фильтра • %.2f м",error)
+        }
+    }
+    @Published var status = ""
+    @Published var report = ""
+    private var session: ARSession?
+    private var start = 0.0, first:Double?, last = 0.0
+    private var angle = 0.0, sx = 0.0, sy = 0.0
+    private var total = 0, pairs = 0, close = 0
+    private var sum = 0.0, maximum = 0.0
+
+    func begin(site:String,url:URL) -> Bool {
+        report = ""
+        guard let data = try? Data(contentsOf:url),
+              let map = try? NSKeyedUnarchiver.unarchivedObject(ofClass:ARWorldMap.self,from:data) else {
+            status = "Для теста нужна сохранённая карта ARKit"
+            return false
+        }
+        let d = UserDefaults.standard
+        angle = d.double(forKey:site+".rot") * .pi/180
+        sx = d.double(forKey:site+".sx"); sy = d.double(forKey:site+".sy")
+        raw = ""; relative = RelativeMotion(); matches = 0; failed = 0; rejected = 0; rawSum = 0
+        total = 0; pairs = 0; close = 0; sum = 0; maximum = 0; first = nil; last = 0
+        let config = ARWorldTrackingConfiguration()
+        config.initialWorldMap = map
+        let ar = ARSession()
+        session = ar
+        start = ProcessInfo.processInfo.systemUptime
+        status = "Наведите камеру на знакомое место"
+        ar.run(config,options:[.resetTracking,.removeExistingAnchors])
+        return true
+    }
+
+    func sample(_ locator:Navigator) {
+        let grid = locator.graph?.grid
+        guard let ar = session, let grid = grid else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+
+        guard let frame = ar.currentFrame, case .normal = frame.camera.trackingState,
+              now-frame.timestamp < 0.5 else {
+            relative = RelativeMotion()
+            reference = nil; locator.lostCamera()
+            status = "ARKit ищет привязку · покажите знакомый участок"
+            return
+        }
+        guard frame.timestamp > last else { return }
+        last = frame.timestamp
+        let t = frame.camera.transform.columns.3
+        if locator.assisted {
+            locator.relativeStep = relative.consume(CGPoint(x:Double(t.x),y:Double(t.z)),frame.timestamp)
+        }
+        let point = locator.point
+        if point != nil && first == nil { first = now-start }
+        let x = Double(t.x)*39.37007874, y = Double(t.z)*39.37007874
+        let p = CGPoint(x:sx+x*cos(angle)-y*sin(angle),y:sy+x*sin(angle)+y*cos(angle))
+        reference = p; total += 1
+        guard let point = point else { status = "ARKit готов · ждём синюю точку"; return }
+        let error = distance(point,p)*0.0254
+        sum += error; maximum = max(maximum,error); pairs += 1
+        if error<=1 && grid.clear(point,p) { close += 1 }
+        status = String(format:"ARKit • сейчас %.2f м · средняя %.2f м",error,sum/Double(pairs))
+    }
+
+    func finish() {
+        guard let ar = session else { return }
+        ar.pause(); session = nil; reference = nil; status = ""
+        let summary = matches == 0 ? "DTW • нет точек, пропусков \(rejected)" :
+            String(format:"DTW • средняя %.2f м · >2 м %d из %d · пропусков %d",rawSum/Double(matches),failed,matches,rejected)
+        raw = ""
+        guard pairs>0 else { report = "Нет пар ARKit и навигации\n"+summary; return }
+        report = String(format:"Средняя %.2f м · макс. %.2f м\nПервая позиция %.1f с · пар %d из %d\nДо 1 м без преград · %d%% пар",
+                        sum/Double(pairs),maximum,first ?? 0,pairs,total,100*close/pairs)+"\n"+summary
+    }
+}
+
 private struct NavigationPanel: View {
+    @StateObject private var test = FieldTest()
+    @State private var mode = 0
+    private var testing:Bool { mode != 0 }
+    @State private var coverage = false
+    private let tick = Timer.publish(every:0.2,on:.main,in:.common).autoconnect()
+
     @State private var follow = true
     @State private var meters: CGFloat = 10
     @GestureState private var pinch: CGFloat = 1
@@ -3067,7 +3315,7 @@ private struct NavigationPanel: View {
     private func map(_ image:UIImage) -> some View {
         let tracking = follow && locator.point != nil
         let span = min(40,max(3,meters/pinch))
-        return MovingPlan(image:image,graph:locator.graph,goal:locator.goal,line:locator.line,
+        return MovingPlan(image:image,reference:test.reference,coverage:coverage,graph:locator.graph,goal:locator.goal,line:locator.line,
                           position:locator.point,following:tracking,meters:span,focus:locator.point ?? .zero) { target in
             guard let graph = locator.graph, let i = graph.nearest(target,limit:48) else { return }
             locator.goal = graph.nodes[i]
@@ -3114,35 +3362,70 @@ private struct NavigationPanel: View {
                 }
                 map(image)
                 if locator.running {
-                    Text("Шаги · \(locator.steps)   Узлы · \(locator.graph?.nodes.count ?? 0)")
+                    HStack {
+                        Text(mode == 2 ? String(format:"Путь %.1f м",locator.traveled) : "Шаги · \(locator.steps)")
+                        Spacer()
+                        Button(coverage ? "Скрыть покрытие" : "Покрытие базы") {
+                            coverage.toggle()
+                            if coverage { follow = false }
+                        }
+                    }
+                    if coverage { Text("Красный — нет записей · Оранжевый — 1 · Зелёный — 2+").font(.caption) }
                     Text(locator.goal == nil ? "Коснитесь линии графа для выбора цели" :
                         (locator.point == nil ? "Цель выбрана · ждём позицию" :
                             (locator.line.isEmpty ? "Нет связного пути" : "Путь к цели выделен оранжевым"))).font(.caption)
                 } else {
+                    Picker("Режим",selection:$mode) {
+                        Text("Без камеры").tag(0)
+                        Text("Проверка").tag(1)
+                        Text("ARKit + DTW").tag(2)
+                    }.pickerStyle(.segmented)
+                    if testing {
+                        Text(mode == 2 ? "Камера измеряет путь и повороты · старт по DTW" : "Независимые шаги + DTW · камера только для сравнения").font(.caption)
+                    }
                     Stepper("Ширина человека · \(bodyWidth) см",value:$bodyWidth,in:0...90,step:5)
-                    Stepper("Длина шага · \(locator.cm) см",value:$locator.cm,in:40...100,step:5)
+                    if mode != 2 { Stepper("Длина шага · \(locator.cm) см",value:$locator.cm,in:40...100,step:5) }
                 }
                 if locator.running {
                     Label(locator.point == nil ? "Поиск" : (locator.strong ? "Уверенная привязка" : "Приблизительно"),
                           systemImage:"circle.fill")
                         .foregroundColor(locator.point == nil ? .red : (locator.strong ? .green : .orange))
-                    Text(locator.calibrated ? "Смещения датчиков учтены" : "Для калибровки замрите на 3 секунды")
-                        .font(.caption)
+                    if mode == 2 { Text("Зелёный • ARKit    Синий • навигация").font(.caption) }
+                    else { Text(locator.calibrated ? "Смещения датчиков учтены" : "Для калибровки замрите на 3 секунды")
+                        .font(.caption) }
                 }
                 Text(locator.message).font(.headline)
-                Text("Маршрутов в базе · \(locator.count)").font(.caption)
+                if !test.raw.isEmpty { Text(test.raw).font(.caption) }
+                if !test.status.isEmpty { Text(test.status).font(.caption.bold()) }
+                if !locator.running && !test.report.isEmpty { Text(test.report).font(.footnote).textSelection(.enabled) }
+                if locator.running { Text("Маршрутов в SQLite · \(locator.count)").font(.caption) }
                 Button(locator.running ? "Остановить" : "Определить положение") {
-                    if locator.running { locator.stop() }
-                    else { follow = true; locator.start(site:recorder.siteName,folder:recorder.siteFile("plan.png").deletingLastPathComponent(),image:image) }
+                    if locator.running { test.finish(); locator.stop() }
+                    else {
+                        if testing && !test.begin(site:recorder.siteName,url:recorder.siteFile("worldmap")) { return }
+                        if !testing { test.status = ""; test.report = "" }
+                        locator.assisted = mode == 2
+                        locator.compare = testing ? test.evaluator() : nil
+                        coverage = false; follow = !testing; locator.start(site:recorder.siteName,folder:recorder.siteFile("plan.png").deletingLastPathComponent(),image:image)
+                        if !locator.running { test.finish() }
+                    }
                 }.buttonStyle(.borderedProminent)
-                Text("Экспериментально. Держите телефон перед собой. Используйте маршруты с общей привязкой к плану.")
-                    .font(.caption).foregroundColor(.secondary)
+                if !locator.running {
+                    Text("Телефон перед собой · CSV должны быть привязаны к плану").font(.caption).foregroundColor(.secondary)
+                }
             } else {
                 Text("Выберите объект с сохранённой картой на вкладке «Сканер».")
             }
         }.multilineTextAlignment(.center).padding()
         .onAppear { image = UIImage(contentsOfFile:recorder.siteFile("plan.png").path) }
-        .onDisappear { locator.stop() }
-        .onChange(of:phase) { if $0 != .active { locator.stop() } }
+        .onReceive(tick) { _ in
+            if locator.running && testing {
+                test.sample(locator)
+                locator.compare = test.evaluator()
+            }
+        }
+        .onChange(of:locator.running) { active in if !active { test.finish() } }
+        .onDisappear { test.finish(); locator.stop() }
+        .onChange(of:phase) { if $0 != .active { test.finish(); locator.stop() } }
     }
 }
