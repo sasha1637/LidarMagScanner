@@ -1961,35 +1961,54 @@ private enum MagneticDTW {
         return true
     }
 
-    static func locate(_ query: [SIMD2<Double>], in routes: [[Sample]]) -> Fix? {
+    static func locate(_ query: [SIMD2<Double>], in routes: [[Sample]], grid: WalkGrid? = nil, prior: CGPoint? = nil) -> Fix? {
         var q = query
         let n = q.count
         guard n >= 25, normalize(&q) else { return nil }
         var candidates = [Fix]()
         var ref = q
         var prev = [Double](repeating:.infinity,count:n+1), row = prev
-        for route in routes where route.count >= n {
-            for start in 0...(route.count-n) {
-                for i in 0..<n { ref[i] = route[start+i].field }
-                guard normalize(&ref) else { continue }
-                for reverse in [false,true] {
-                    for j in 0...n { prev[j] = j == 0 ? 0 : .infinity }
-                    for i in 1...n {
-                        let lo = max(1,i-4), hi = min(n,i+4)
-                        row[lo-1] = .infinity
-                        if hi < n { row[hi+1] = .infinity }
-                        for j in lo...hi {
-                            let d = ref[reverse ? n-j : j-1] - q[i-1]
-                            row[j] = abs(d.x)+0.7*abs(d.y)+min(prev[j-1],min(prev[j],row[j-1])+0.12)
-                        }
-                        swap(&prev,&row)
+        // Compare the same signature at three walking speeds in both directions.
+        for route in routes {
+            for span in [n,n-n/4,n+n/4] where route.count >= span {
+                let ratio = Double(span-1)/Double(n-1)
+                for start in 0...(route.count-span) {
+                    if let p = prior, distance(route[start].point,p)>80,
+                       distance(route[start+span-1].point,p)>80 { continue }
+                    for i in 0..<n {
+                        let x = Double(i)*ratio
+                        let k = min(span-1,Int(x))
+                        let v = route[start+k].field
+                        let next = route[start+min(k+1,span-1)].field
+                        ref[i] = v+(next-v)*(x-Double(k))
                     }
-                    let error = prev[n]/Double(n)
-                    guard error < 0.65 else { continue }
-                    let end = reverse ? start : start+n-1
-                    let p = route[end].point, a = route[end+(reverse ? 8 : -8)].point
-                    guard distance(p,a) > 10 else { continue }
-                    candidates.append(Fix(point:p,course:atan2(p.y-a.y,p.x-a.x),error:error))
+                    guard normalize(&ref) else { continue }
+                    for reverse in [false,true] {
+                        let end = reverse ? start : start+span-1
+                        let p = route[end].point, a = route[end+(reverse ? 8 : -8)].point
+                        guard distance(p,a)>10 else { continue }
+                        if let prior = prior, distance(p,prior)>80 { continue }
+                        if let grid = grid, !grid.clear(prior ?? p,p) { continue }
+                        for j in 0...n { prev[j] = j == 0 ? 0 : .infinity }
+                        var rejected = false
+                        for i in 1...n {
+                            var minimum = Double.infinity
+                            let lo = max(1,i-4), hi = min(n,i+4)
+                            row[lo-1] = .infinity
+                            if hi < n { row[hi+1] = .infinity }
+                            for j in lo...hi {
+                                let d = ref[reverse ? n-j : j-1] - q[i-1]
+                                row[j] = abs(d.x)+0.7*abs(d.y)+min(prev[j-1],min(prev[j],row[j-1])+0.12)
+                                minimum = min(minimum,row[j])
+                            }
+                            if minimum > 0.65*Double(n) { rejected = true; break }
+                            swap(&prev,&row)
+                        }
+                        if rejected { continue }
+                        let error = prev[n]/Double(n)
+                        guard error < 0.65 else { continue }
+                        candidates.append(Fix(point:p,course:atan2(p.y-a.y,p.x-a.x),error:error))
+                    }
                 }
             }
         }
@@ -2003,22 +2022,71 @@ private enum MagneticDTW {
 
 private func distance(_ a: CGPoint,_ b: CGPoint) -> Double { hypot(a.x-b.x,a.y-b.y) }
 
+// Block-diagonal EKF: relative yaw, residual gyro bias and log stride scale.
+// Map orientation remains a hypothesis of each particle.
+private struct NavigationEKF {
+    var yaw = 0.0, bias = 0.0
+    private var yy = 0.04, yb = 0.0, bb = 0.0004
+    private var logScale = 0.0, variance = 0.01
+    private var anchor: (point: CGPoint, step: Int, yaw: Double)?
+    var scale: Double { exp(logScale) }
+
+    mutating func predict(_ dt:Double,_ rate:Double,_ bearing:Double?) {
+        guard dt > 0, dt < 0.25 else {
+            yaw = bearing ?? yaw
+            yy = 0.04; yb = 0; anchor = nil
+            return
+        }
+        yaw += (rate-bias)*dt
+        yy += dt*(dt*bb-2*yb+0.0002)
+        yb -= dt*bb
+        bb += dt*0.0000001
+        if let a = anchor, abs(yaw-a.yaw)>0.32 { anchor = nil }
+        guard let b = bearing else { return }
+        // Core Motion and rate share sensors. Give attitude a low weight.
+        let residual = atan2(sin(b-yaw),cos(b-yaw))
+        guard abs(residual)<0.7 else { return }
+        let s = yy+0.16
+        let ky = yy/s, kb = yb/s
+        yaw += ky*residual
+        bias = min(0.06,max(-0.06,bias+kb*residual))
+        bb -= kb*yb
+        yb *= 1-ky
+        yy *= 1-ky
+    }
+
+    mutating func resetAnchor() { anchor = nil }
+
+    mutating func observe(_ fix:MagneticDTW.Fix, step:Int, nominal:Double, grid:WalkGrid) {
+        guard fix.error < 0.22 else { return }
+        guard let a = anchor else { anchor = (fix.point,step,yaw); return }
+        let count = step-a.step
+        guard count >= 8 else { return }
+        anchor = (fix.point,step,yaw)
+        guard count <= 20, grid.clear(a.point,fix.point) else { return }
+        // Distance model h = N * nominal * exp(logScale), Jacobian H = h.
+        let h = Double(count)*nominal*scale
+        let innovation = distance(a.point,fix.point)-h
+        guard abs(innovation)<0.25*h else { return }
+        variance += 0.0005
+        let gain = variance*h/(h*h*variance+2*pow(14+35*fix.error,2))
+        logScale = min(log(1.15),max(log(0.85),logScale+gain*innovation))
+        variance *= 1-gain*h
+    }
+}
+
 private struct Gait {
-    var heading = 0.0
+    var ekf = NavigationEKF()
+    var heading: Double { ekf.yaw }
     var last = 0.0, peak = -1.0, step = -1.0
     var fast = 0.0, slow = 0.0
     mutating func update(_ time: Double,_ vertical: Double,_ rate: Double,_ rotation: Double,_ bearing: Double?) -> Bool {
         let dt = time-last
         last = time
+        ekf.predict(dt,rate,bearing)
         guard dt > 0, dt < 0.25 else {
-            heading = bearing ?? heading
             fast = 0; slow = 0; peak = -1
             return false
-        }
-        heading += rate*dt
-        if let b = bearing {
-            let d = b-heading
-            heading += (1-exp(-dt/3))*atan2(sin(d),cos(d))
         }
         fast += (1-exp(-dt/0.045))*(vertical-fast)
         slow += (1-exp(-dt/0.4))*(vertical-slow)
@@ -2299,15 +2367,17 @@ private final class Navigator: ObservableObject {
             if window.count > 75 { window.removeFirst(window.count-75) }
             steps += moving ? 1 : 2
             moving = true
-            filter?.advance(gait.heading,Double(cm)/2.54)
+            filter?.advance(gait.heading,Double(cm)*gait.ekf.scale/2.54)
+            if filter?.position == nil { gait.ekf.resetAnchor() }
             point = filter?.position
             route()
             message = point == nil ? "Поиск · окно \(size/5) с" : "По шагам · \(filter?.age ?? 0) после привязки"
             guard !working, window.count >= size, samples >= nextSearch else { return }
             let query = Array(window.suffix(size)), generation = epoch, atStep = steps
+            let grid = graph?.grid, prior = point
             working = true; nextSearch = samples+5
             queue.async {
-                let fix = MagneticDTW.locate(query,in:routes)
+                let fix = MagneticDTW.locate(query,in:routes,grid:grid,prior:prior)
                 DispatchQueue.main.async {
                     guard self.token == id else { return }
                     self.working = false
@@ -2326,6 +2396,9 @@ private final class Navigator: ObservableObject {
                         }
                     }
                     if self.filter?.correct(f,self.gait.heading) == true {
+                        if let grid = self.graph?.grid {
+                            self.gait.ekf.observe(f,step:self.steps,nominal:Double(self.cm)/2.54,grid:grid)
+                        }
                         self.point = self.filter?.position
                         self.route()
                         self.pending = nil; self.size = 25
