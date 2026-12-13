@@ -1716,6 +1716,7 @@ struct ContentView: View {
                 .tabItem { Label("Планы",systemImage:"map") }.tag(1)
             FileHistory(plans:false,use:usePlan)
                 .tabItem { Label("Записи",systemImage:"waveform") }.tag(2)
+            NavigationPanel(recorder:recorder).tabItem { Label("Навигация",systemImage:"location") }.tag(3)
         }
         .tint(.teal)
         .onChange(of:tab) { value in
@@ -1906,5 +1907,191 @@ struct ContentView: View {
         .disabled(recorder.savingMap || (!recorder.isRecording && ((recorder.appendMode && !recorder.isTrackingGood) ||
             recorder.siteName.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || recorder.siteName.contains("/"))))
         .padding(.horizontal).padding(.vertical,8).background(.regularMaterial)
+    }
+}
+
+// Локальный поиск подотрезка маршрута. Один отсчёт каждые 200 мс.
+private enum MagneticDTW {
+    struct Sample {
+        let field: SIMD2<Double>
+        let point: CGPoint
+    }
+
+    static func features(_ x: Double,_ y: Double,_ z: Double,
+                         _ gx: Double,_ gy: Double,_ gz: Double) -> SIMD2<Double> {
+        SIMD2(sqrt(x*x+y*y+z*z), x*gx+y*gy+z*gz)
+    }
+
+    static func read(_ url: URL, site: String) -> [Sample] {
+        guard let text = try? String(contentsOf:url,encoding:.utf8) else { return [] }
+        let rows = text.split(whereSeparator: { $0.isNewline })
+        guard let header = rows.first, header.hasSuffix("(Site: \(site))"),
+              header.contains("calMagX"), header.contains("qW,estX,estY") else { return [] }
+        var result = [Sample]()
+        for i in stride(from:1,to:rows.count,by:10) {
+            let row = rows[i].split(separator:",",omittingEmptySubsequences:false)
+            guard row.count >= 27 else { continue }
+            let v = [15,16,17,1,2,3,4,5,6,25,26].compactMap { Double(row[$0]) }
+            guard v.count == 11, v.allSatisfy({ $0.isFinite }) else { continue }
+            let f = features(v[0],v[1],v[2],v[3]-v[6],v[4]-v[7],v[5]-v[8])
+            if f.x > 1 && f.x < 2000 && abs(f.y) <= f.x+1 {
+                result.append(Sample(field:f,point:CGPoint(x:v[9],y:v[10])))
+            }
+        }
+        return result.count >= 25 ? result : []
+    }
+
+    static func locate(_ query: [SIMD2<Double>], in routes: [[Sample]]) -> CGPoint? {
+        guard query.count >= 25, let first = query.first,
+              query.contains(where:{ hypot($0.x-first.x,$0.y-first.y) > 2 }) else { return nil }
+        var candidates = [(Double,CGPoint)]()
+        for route in routes where route.count >= query.count {
+            for reverse in [false,true] {
+                var prev = [Double](repeating:0,count:route.count+1)
+                var row = prev
+                for q in query {
+                    row[0] = .infinity
+                    for j in 1...route.count {
+                        let sample = route[reverse ? route.count-j : j-1]
+                        let delta = sample.field-q
+                        let cost = abs(delta.x)+0.6*abs(delta.y)
+                        row[j] = cost + min(prev[j-1],prev[j]+0.45,row[j-1]+0.45)
+                    }
+                    swap(&prev,&row)
+                }
+                for j in 1...route.count {
+                    let cost = prev[j]/Double(query.count)
+                    if cost < 6 {
+                        candidates.append((cost,route[reverse ? route.count-j : j-1].point))
+                    }
+                }
+            }
+        }
+        guard let best = candidates.min(by:{ $0.0 < $1.0 }), best.0 < 4 else { return nil }
+        for (cost,p) in candidates where cost < best.0*1.25+0.45 {
+            if hypot(best.1.x-p.x,best.1.y-p.y) > 79 { return nil }
+        }
+        return best.1
+    }
+}
+
+private final class Navigator: ObservableObject {
+    @Published var running = false
+    @Published var message = "Для поиска нужны записи маршрутов этого объекта."
+    @Published var point: CGPoint?
+    @Published var count = 0
+    private var token = UUID()
+    private let motion = CMMotionManager()
+    private let queue = DispatchQueue(label:"scanner.dtw",qos:.userInitiated)
+    private var window = [SIMD2<Double>]()
+    private var working = false
+    private var lastTime = 0.0
+
+    func stop() {
+        token = UUID()
+        running = false
+        motion.stopDeviceMotionUpdates()
+        window = []
+        point = nil
+        lastTime = 0
+        working = false
+        message = "Поиск остановлен"
+    }
+
+    func start(site:String,folder:URL) {
+        stop()
+        guard motion.isDeviceMotionAvailable && motion.isMagnetometerAvailable else {
+            message = "Магнитометр недоступен"; return
+        }
+        count = 0
+        running = true
+        message = "Читаю локальные CSV…"
+        let id = token
+        queue.async {
+            let files = (try? FileManager.default.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)) ?? []
+            let routes = files.filter { $0.pathExtension.lowercased()=="csv" }.map {
+                MagneticDTW.read($0,site:site)
+            }.filter { !$0.isEmpty }
+            DispatchQueue.main.async {
+                guard self.token == id else { return }
+                self.count = routes.count
+                guard !routes.isEmpty else {
+                    self.running = false
+                    self.message = "Нет подходящих CSV. Запишите маршрут длиной от 5 секунд."
+                    return
+                }
+                self.message = "Идите по записанному маршруту"
+                self.motion.deviceMotionUpdateInterval = 0.2
+                self.motion.startDeviceMotionUpdates(using:.xArbitraryCorrectedZVertical,to:.main) { [weak self] data,_ in
+                    guard let self = self, self.token == id else { return }
+                    guard let data = data, data.magneticField.accuracy != .uncalibrated else {
+                        self.window = []; self.point = nil; self.message = "Ожидаю калибровку компаса"; return
+                    }
+                    if data.timestamp-self.lastTime > 0.6 { self.window = []; self.point = nil }
+                    self.lastTime = data.timestamp
+                    let m = data.magneticField.field, g = data.gravity
+                    self.window.append(MagneticDTW.features(m.x,m.y,m.z,g.x,g.y,g.z))
+                    if self.window.count > 25 { self.window.removeFirst() }
+                    guard self.window.count == 25 else {
+                        self.message = "Собираю измерения · \(self.window.count)/25"; return
+                    }
+                    guard !self.working else { return }
+                    self.working = true
+                    let samples = self.window
+                    self.queue.async {
+                        let match = MagneticDTW.locate(samples,in:routes)
+                        DispatchQueue.main.async {
+                            guard self.token == id else { return }
+                            self.working = false
+                            guard self.window.count == 25 else { return }
+                            self.point = match
+                            self.message = match == nil ? "Нет однозначного совпадения" : "Оценка по магнитному полю"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct NavigationPanel: View {
+    @ObservedObject var recorder: LidarMagRecorder
+    @StateObject private var locator = Navigator()
+    @State private var image: UIImage?
+    @Environment(\.scenePhase) private var phase
+    var body: some View {
+        VStack(spacing:16) {
+            Text("Навигация · DTW").font(.title2.bold())
+            Text(recorder.siteName).font(.headline)
+            if let image = image {
+                Canvas { context,size in
+                    let scale = min(size.width/image.size.width,size.height/image.size.height)
+                    let w = image.size.width*scale, h = image.size.height*scale
+                    let rect = CGRect(x:(size.width-w)/2,y:(size.height-h)/2,width:w,height:h)
+                    context.draw(Image(uiImage:image),in:rect)
+                    if let p = locator.point {
+                        let d = UserDefaults.standard
+                        let x = p.x-CGFloat(d.double(forKey:recorder.siteName+".ox"))
+                        let y = p.y-CGFloat(d.double(forKey:recorder.siteName+".oy"))
+                        let dot = CGRect(x:rect.minX+x*scale-8,y:rect.minY+y*scale-8,width:16,height:16)
+                        context.fill(Path(ellipseIn:dot),with:.color(.blue))
+                        context.stroke(Path(ellipseIn:dot),with:.color(.white),lineWidth:3)
+                    }
+                }
+                Text(locator.message).font(.headline)
+                Text("Маршрутов в базе · \(locator.count)").font(.caption)
+                Button(locator.running ? "Остановить" : "Определить положение") {
+                    if locator.running { locator.stop() }
+                    else { locator.start(site:recorder.siteName,folder:recorder.siteFile("plan.png").deletingLastPathComponent()) }
+                }.buttonStyle(.borderedProminent)
+                Text("Экспериментальный режим. Используйте CSV с общей привязкой к текущему плану.")
+                    .font(.caption).foregroundColor(.secondary)
+            } else {
+                Text("Выберите объект с сохранённой картой на вкладке «Сканер».")
+            }
+        }.multilineTextAlignment(.center).padding()
+        .onAppear { image = UIImage(contentsOfFile:recorder.siteFile("plan.png").path) }
+        .onDisappear { locator.stop() }
+        .onChange(of:phase) { if $0 != .active { locator.stop() } }
     }
 }
