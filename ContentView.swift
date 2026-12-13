@@ -1,3 +1,4 @@
+import SQLite3
 import QuickLook
 import SwiftUI
 import ARKit
@@ -1910,6 +1911,96 @@ struct ContentView: View {
     }
 }
 
+// Per-site derived index. CSV remains the source of truth, including deletions.
+private enum MagneticIndex {
+    enum Failure: Error { case sqlite }
+    static func load(folder:URL, site:String) throws -> [[MagneticDTW.Sample]] {
+        let files = try FileManager.default.contentsOfDirectory(at:folder,
+            includingPropertiesForKeys:[.contentModificationDateKey,.fileSizeKey])
+        let path = folder.appendingPathComponent("site_\(site).mag.sqlite").path
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open(path,&db) == SQLITE_OK else { throw Failure.sqlite }
+        func run(_ sql:String) throws {
+            guard sqlite3_exec(db,sql,nil,nil,nil) == SQLITE_OK else { throw Failure.sqlite }
+        }
+        func statement(_ sql:String) throws -> OpaquePointer {
+            var s: OpaquePointer?
+            guard sqlite3_prepare_v2(db,sql,-1,&s,nil) == SQLITE_OK, let s = s else { throw Failure.sqlite }
+            return s
+        }
+        try run("""
+            PRAGMA foreign_keys=ON;
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS routes(id INTEGER PRIMARY KEY, name TEXT UNIQUE, modified REAL, bytes INTEGER);
+            CREATE TABLE IF NOT EXISTS samples(route INTEGER REFERENCES routes ON DELETE CASCADE,
+                seq INTEGER, x REAL, y REAL, field_uT REAL, inclination_deg REAL, PRIMARY KEY(route,seq)) WITHOUT ROWID;
+            CREATE TEMP TABLE current(name TEXT PRIMARY KEY, modified REAL, bytes INTEGER);
+            """)
+        let mark = try statement("INSERT INTO current VALUES(?,?,?)")
+        defer { sqlite3_finalize(mark) }
+        for file in files where file.pathExtension.lowercased()=="csv" {
+            let info = try file.resourceValues(forKeys:[.contentModificationDateKey,.fileSizeKey])
+            guard let date = info.contentModificationDate, let size = info.fileSize else { throw Failure.sqlite }
+            guard sqlite3_bind_text(mark,1,file.lastPathComponent,-1,unsafeBitCast(-1,to:sqlite3_destructor_type.self)) == SQLITE_OK,
+                  sqlite3_bind_double(mark,2,date.timeIntervalSince1970) == SQLITE_OK,
+                  sqlite3_bind_int64(mark,3,Int64(size)) == SQLITE_OK,
+                  sqlite3_step(mark) == SQLITE_DONE else { throw Failure.sqlite }
+            sqlite3_reset(mark)
+        }
+        try run("""
+            DELETE FROM routes WHERE NOT EXISTS (SELECT 1 FROM current c WHERE c.name=routes.name
+                AND c.modified=routes.modified AND c.bytes=routes.bytes);
+            """)
+        let pending = try statement("SELECT name FROM current EXCEPT SELECT name FROM routes")
+        defer { sqlite3_finalize(pending) }
+        var names = [String]()
+        var code = sqlite3_step(pending)
+        while code == SQLITE_ROW {
+            names.append(String(cString:sqlite3_column_text(pending,0)))
+            code = sqlite3_step(pending)
+        }
+        guard code == SQLITE_DONE else { throw Failure.sqlite }
+        let add = try statement("INSERT INTO routes(name,modified,bytes) SELECT * FROM current WHERE name=?")
+        defer { sqlite3_finalize(add) }
+        let insert = try statement("INSERT INTO samples VALUES(?,?,?,?,?,?)")
+        defer { sqlite3_finalize(insert) }
+        for name in names {
+            let route = MagneticDTW.read(folder.appendingPathComponent(name),site:site)
+            guard !route.isEmpty else { continue }
+            guard sqlite3_bind_text(add,1,name,-1,unsafeBitCast(-1,to:sqlite3_destructor_type.self)) == SQLITE_OK,
+                  sqlite3_step(add) == SQLITE_DONE else { throw Failure.sqlite }
+            sqlite3_reset(add)
+            let id = sqlite3_last_insert_rowid(db)
+            for (i,s) in route.enumerated() {
+                guard sqlite3_bind_int64(insert,1,id) == SQLITE_OK,
+                      sqlite3_bind_int64(insert,2,Int64(i)) == SQLITE_OK,
+                      sqlite3_bind_double(insert,3,s.point.x) == SQLITE_OK,
+                      sqlite3_bind_double(insert,4,s.point.y) == SQLITE_OK,
+                      sqlite3_bind_double(insert,5,s.field.x) == SQLITE_OK,
+                      sqlite3_bind_double(insert,6,s.field.y) == SQLITE_OK,
+                      sqlite3_step(insert) == SQLITE_DONE else { throw Failure.sqlite }
+                sqlite3_reset(insert)
+            }
+        }
+        try run("COMMIT")
+        let read = try statement("SELECT route,x,y,field_uT,inclination_deg FROM samples ORDER BY route,seq")
+        defer { sqlite3_finalize(read) }
+        var routes = [[MagneticDTW.Sample]](), last:Int64?
+        code = sqlite3_step(read)
+        while code == SQLITE_ROW {
+            let id = sqlite3_column_int64(read,0)
+            if id != last { routes.append([]); last = id }
+            let point = CGPoint(x:sqlite3_column_double(read,1),y:sqlite3_column_double(read,2))
+            let f = SIMD2(sqlite3_column_double(read,3),sqlite3_column_double(read,4))
+            routes[routes.count-1].append(.init(field:f,point:point))
+            code = sqlite3_step(read)
+        }
+        guard code == SQLITE_DONE else { throw Failure.sqlite }
+        return routes
+    }
+}
+
 // Локальный поиск подотрезка маршрута. Один отсчёт каждые 200 мс.
 private enum MagneticDTW {
     struct Sample {
@@ -1919,7 +2010,12 @@ private enum MagneticDTW {
 
     static func features(_ x: Double,_ y: Double,_ z: Double,
                          _ gx: Double,_ gy: Double,_ gz: Double) -> SIMD2<Double> {
-        SIMD2(sqrt(x*x+y*y+z*z), x*gx+y*gy+z*gz)
+        let f = sqrt(x*x+y*y+z*z)
+        let gravity = sqrt(gx*gx+gy*gy+gz*gz)
+        guard gravity > 0.5, f > 1, f < 2000 else { return .zero }
+        let v = (x*gx+y*gy+z*gz)/gravity
+        let horizontal = sqrt(max(0,f*f-v*v))
+        return SIMD2(f,atan2(v,horizontal)*180/Double.pi)
     }
 
     static func read(_ url: URL, site: String) -> [Sample] {
@@ -1934,7 +2030,7 @@ private enum MagneticDTW {
             let v = [15,16,17,1,2,3,4,5,6,25,26].compactMap { Double(row[$0]) }
             guard v.count == 11, v.allSatisfy({ $0.isFinite }) else { continue }
             let f = features(v[0],v[1],v[2],v[3]-v[6],v[4]-v[7],v[5]-v[8])
-            if f.x > 1 && f.x < 2000 && abs(f.y) <= f.x+1 {
+            if f.x > 1 && f.y.isFinite {
                 result.append(Sample(field:f,point:CGPoint(x:v[9],y:v[10])))
             }
         }
@@ -1947,24 +2043,36 @@ private enum MagneticDTW {
         let error: Double
     }
 
-    // Remove a constant bias and shared gain, retaining the relative channel amplitudes.
-    static func normalize(_ a: inout [SIMD2<Double>]) -> Bool {
+    // Weight channels by variation above a noise floor (µT, degrees).
+    static func normalize(_ a: inout [SIMD2<Double>]) -> SIMD2<Double>? {
         let mean = a.reduce(SIMD2<Double>.zero,+) / Double(a.count)
-        var energy = 0.0
+        var energy = SIMD2<Double>.zero
         for i in a.indices {
             a[i] -= mean
-            energy += a[i].x*a[i].x + a[i].y*a[i].y
+            energy += a[i]*a[i]
         }
-        let rms = sqrt(energy / Double(a.count))
-        guard rms > 0.85 else { return false }
-        for i in a.indices { a[i] /= rms }
-        return true
+        energy /= Double(a.count)
+        guard energy.x > 0.72 || energy.y > 1.44 else { return nil }
+        let floor = SIMD2<Double>(0.49,1.0)
+        let variance = energy+floor
+        let scale = SIMD2(sqrt(variance.x),sqrt(variance.y))
+        for i in a.indices { a[i] /= scale }
+        return energy/variance
+    }
+
+    static func slopes(_ values:[SIMD2<Double>], into result:inout [SIMD2<Double>]) {
+        for i in values.indices {
+            let l = max(0,i-1), r = min(values.count-1,i+1)
+            result[i] = (values[r]-values[l])/Double(r-l)
+        }
     }
 
     static func locate(_ query: [SIMD2<Double>], in routes: [[Sample]], grid: WalkGrid? = nil, prior: CGPoint? = nil) -> Fix? {
         var q = query
         let n = q.count
-        guard n >= 25, normalize(&q) else { return nil }
+        guard n >= 25, let quality = normalize(&q) else { return nil }
+        var dq = q, dr = q
+        slopes(q,into:&dq)
         var candidates = [Fix]()
         var ref = q
         var prev = [Double](repeating:.infinity,count:n+1), row = prev
@@ -1982,7 +2090,10 @@ private enum MagneticDTW {
                         let next = route[start+min(k+1,span-1)].field
                         ref[i] = v+(next-v)*(x-Double(k))
                     }
-                    guard normalize(&ref) else { continue }
+                    guard let strength = normalize(&ref) else { continue }
+                    slopes(ref,into:&dr)
+                    let weights = quality*strength+SIMD2<Double>(repeating:0.12)
+                    let w = weights*1.45/(weights.x+weights.y)
                     for reverse in [false,true] {
                         let end = reverse ? start : start+span-1
                         let p = route[end].point, a = route[end+(reverse ? 8 : -8)].point
@@ -1997,8 +2108,12 @@ private enum MagneticDTW {
                             row[lo-1] = .infinity
                             if hi < n { row[hi+1] = .infinity }
                             for j in lo...hi {
-                                let d = ref[reverse ? n-j : j-1] - q[i-1]
-                                row[j] = abs(d.x)+0.7*abs(d.y)+min(prev[j-1],min(prev[j],row[j-1])+0.12)
+                                let k = reverse ? n-j : j-1
+                                let d = ref[k]-q[i-1]
+                                let slope = (reverse ? -dr[k] : dr[k])-dq[i-1]
+                                let cost = w.x*(abs(d.x)+0.35*abs(slope.x))
+                                    + w.y*(abs(d.y)+0.35*abs(slope.y))
+                                row[j] = cost+min(prev[j-1],min(prev[j],row[j-1])+0.12)
                                 minimum = min(minimum,row[j])
                             }
                             if minimum > 0.65*Double(n) { rejected = true; break }
@@ -2318,10 +2433,17 @@ private final class Navigator: ObservableObject {
             ctx.draw(cg,in:CGRect(x:0,y:0,width:w,height:h))
             let bytes = UnsafeBufferPointer(start:ptr.assumingMemoryBound(to:UInt8.self),count:w*h)
             let grid = WalkGrid(w:w,h:h,pixels:Array(bytes),origin:origin)
-            let files = (try? FileManager.default.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)) ?? []
-            let routes = files.filter { $0.pathExtension.lowercased()=="csv" }.map {
-                MagneticDTW.read($0,site:site)
-            }.filter { !$0.isEmpty }
+            let routes: [[MagneticDTW.Sample]]
+            do {
+                routes = try MagneticIndex.load(folder:folder,site:site)
+            } catch {
+                DispatchQueue.main.async {
+                    guard self.token == id else { return }
+                    self.stop()
+                    self.message = "Не удалось обновить магнитную базу SQLite"
+                }
+                return
+            }
             var network = RouteGraph(grid:grid)
             for r in routes { network.add(r) }
             let built = network
@@ -2414,7 +2536,8 @@ private final class Navigator: ObservableObject {
             message = "Ожидаю калибровку компаса"; return
         }
         let b = data.magneticField.field
-        interval.append(MagneticDTW.features(b.x,b.y,b.z,g.x,g.y,g.z))
+        let sample = MagneticDTW.features(b.x,b.y,b.z,g.x,g.y,g.z)
+        if sample.x > 1 && sample.y.isFinite { interval.append(sample) }
 
     }
 }
