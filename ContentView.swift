@@ -46,6 +46,28 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
 
     // Режим построения карты препятствий из сетки LiDAR
     @Published var buildMap = true
+    @Published var lowerCM = 50
+    @Published var upperCM = 180
+    private var scanSlice = Slice(low:0.50,high:1.80)
+    private static let peopleMode: ARConfiguration.FrameSemantics = {
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.personSegmentationWithDepth) {
+            return .personSegmentationWithDepth
+        }
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.personSegmentation) {
+            return .personSegmentation
+        }
+        return []
+    }()
+    var supportsPeopleFilter: Bool { !Self.peopleMode.isEmpty }
+
+    private func restoreLayer() {
+        let d = UserDefaults.standard
+        let lo = d.integer(forKey:siteName + ".lowCM")
+        let hi = d.integer(forKey:siteName + ".highCM")
+        let valid = lo >= 0 && hi <= 350 && hi-lo >= 5
+        lowerCM = valid ? lo : 50
+        upperCM = valid ? hi : 180
+    }
     @Published var showRoute = false
     private var lastPlanPoint = 0.0
 
@@ -105,6 +127,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 appendMode = false
                 if reset { startPreview() }
                 refreshSiteMap()
+                restoreLayer()
             }
         }
     }
@@ -129,6 +152,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
 
     override init() {
         super.init()
+        restoreLayer()
         refreshSiteMap()
         locationManager.delegate = self
         arSession.delegate = self
@@ -144,6 +168,8 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 config.sceneReconstruction = .mesh
             }
             config.planeDetection = [.horizontal, .vertical]
+            // ARKit исключает распознанных людей из реконструируемой сетки.
+            config.frameSemantics.formUnion(Self.peopleMode)
         }
         // Дорисовка: ARKit узнаёт место по сохранённой карте и продолжает в той же системе координат
         if appendMode {
@@ -196,6 +222,12 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         exportURLs = []
         mapStatus = ""
         generation += 1
+        if buildMap {
+            scanSlice = Slice(low:Float(lowerCM)/100,high:Float(upperCM)/100)
+            let defaults = UserDefaults.standard
+            defaults.set(lowerCM,forKey:siteName + ".lowCM")
+            defaults.set(upperCM,forKey:siteName + ".highCM")
+        }
         survey = Survey()
         position = nil
         aligned = false
@@ -787,8 +819,9 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         // Неизвестный пиксель не стирает наблюдения. Для замены принятой
         // категории требуем последовательные совпадения новой категории.
         static func accept(_ old: UInt8, _ new: UInt8, _ vote: inout UInt8) -> UInt8 {
-            if new == 222 { return old }
-            if old == new || old == 222 { vote = 0; return new }
+            if new == 222 { vote = 0; return old }
+            let furniture = new >= 80 && new < 200
+            if old == new || (old == 222 && !furniture) { vote = 0; return new }
             let code: UInt8 = new == 255 ? 16 : (new < 80 ? 32 : 48)
             vote = vote / 16 == code / 16 ? vote + 1 : code + 1
             if vote >= code + 3 { vote = 0; return new }
@@ -831,16 +864,16 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         }
     }
 
-    private enum Slice {
-        static let low: Float = 0.50
-        static let high: Float = 1.80
+    private struct Slice {
+        let low: Float
+        let high: Float
 
-        static func intersects(_ bottom: Float, _ top: Float) -> Bool {
+        func intersects(_ bottom: Float, _ top: Float) -> Bool {
             top >= low && bottom <= high
         }
 
         // Отсекаем части треугольников и плоскостей за пределами слоя.
-        static func clip(_ vertices: [SIMD3<Float>], floor: Float) -> [SIMD3<Float>] {
+        func clip(_ vertices: [SIMD3<Float>], floor: Float) -> [SIMD3<Float>] {
             var polygon = vertices
             for bound in [floor + low, floor + high] {
                 guard var previous = polygon.last else { return [] }
@@ -866,6 +899,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
     private func buildObstacleMap(preview: Bool = false) {
         guard let frame = arSession.currentFrame else { mapStatus = "Карта: нет данных ARKit"; return }
         let survey = self.survey
+        let slice = scanSlice
         let camera = frame.camera.transform.columns.3
         let meshes = frame.anchors.compactMap { $0 as? ARMeshAnchor }.filter { anchor in
             let t = anchor.transform.columns.3
@@ -992,7 +1026,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 }
                 for point in track { include(point) }
                 for vertices in worldVerts {
-                    for v in vertices where abs(v.y-floorY) < 0.06 || Slice.intersects(v.y-floorY,v.y-floorY) {
+                    for v in vertices where abs(v.y-floorY) < 0.06 || slice.intersects(v.y-floorY,v.y-floorY) {
                         include(toMap(v.x,v.z))
                     }
                 }
@@ -1014,7 +1048,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             }
             obs.setLineWidth(3)
             var directions = Directions()
-            // 3. Сетка: пол → проход, 0.50–1.80 м над полом → препятствие
+            // 3. Сетка: пол → проход, выбранный слой над полом → препятствие
             for (ai, a) in meshes.enumerated() {
                 let wv = worldVerts[ai], fs = a.geometry.faces, cls = a.geometry.classification
                 for f in 0..<fs.count {
@@ -1033,9 +1067,9 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                     }
                     let bottom = min(u.y,v.y,w.y) - floorY
                     let top = max(u.y,v.y,w.y) - floorY
-                    guard c != ceilingRaw, Slice.intersects(bottom,top) else { continue }
-                    let polygon = bottom >= Slice.low && top <= Slice.high
-                        ? [u,v,w] : Slice.clip([u,v,w], floor: floorY)
+                    guard c != ceilingRaw, slice.intersects(bottom,top) else { continue }
+                    let polygon = bottom >= slice.low && top <= slice.high
+                        ? [u,v,w] : slice.clip([u,v,w], floor: floorY)
                     guard polygon.count >= 3 else { continue }
                     if c == wallRaw {
                         var longest: Segment?
@@ -1057,7 +1091,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             }
             for p in planes where p.alignment == .vertical {
                 let boundary = p.geometry.boundaryVertices.map { world(p.transform, $0) }
-                let ws = Slice.clip(boundary, floor: floorY)
+                let ws = slice.clip(boundary, floor: floorY)
                 guard ws.count >= 3 else { continue }
                 let n = p.transform.columns.1
                 let dx = -n.z, dz = n.x
@@ -1152,11 +1186,16 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 let top = max(0,-dy), bottom = min(H,cached.height-dy)
                 if left < right && top < bottom {
                     let src = cached.data!.assumingMemoryBound(to:UInt8.self)
+                    let pending = survey.votes?.data?.assumingMemoryBound(to:UInt8.self)
+                    let stride = survey.votes?.bytesPerRow ?? 0
                     for y in top..<bottom {
                         let row = rp + y*out.bytesPerRow
                         let offset = (y+dy)*cached.bytesPerRow+dx
-                        for x in left..<right where row[x] == 222 {
-                            row[x] = src[offset+x]
+                        for x in left..<right {
+                            let vote = pending?[(y+dy)*stride+dx+x] ?? 0
+                            // Не переносим в итог одиночный новый силуэт из последнего кадра.
+                            let transient = row[x] >= 80 && row[x] < 200 && vote/16 == 3
+                            if row[x] == 222 || transient { row[x] = src[offset+x] }
                         }
                     }
                 }
@@ -1599,6 +1638,8 @@ struct ContentView: View {
                 if recorder.livePlan?.estimatedFloor == true {
                     Text("Уточняю высоту · Покажите пол").font(.caption.bold()).foregroundColor(.orange).padding(.top,8)
                 }
+                Text("Слой \(recorder.lowerCM)–\(recorder.upperCM) см · " + (recorder.supportsPeopleFilter ? "Фильтр людей включён" : "Проверка по кадрам"))
+                    .font(.caption.bold()).padding(.top,6)
                 Text("Стены — графит · Мебель — серый · Проход — белый")
                     .font(.caption2).padding(.top,8)
             }
@@ -1655,6 +1696,7 @@ struct ContentView: View {
                                }))
                     }
                 }
+                if recorder.buildMap && !busy { layerSettings }
                 Label(recorder.trackingStatus,systemImage:recorder.isTrackingGood ? "checkmark.circle.fill" : "viewfinder")
                     .font(.caption.bold()).foregroundColor(recorder.isTrackingGood ? .teal : .orange)
                 if recorder.showRoute || (recorder.buildMap && (busy || recorder.livePlan != nil)) {
@@ -1691,6 +1733,28 @@ struct ContentView: View {
         .scrollDismissesKeyboard(.immediately)
         .safeAreaInset(edge:.bottom) { actionBar }
 
+    }
+
+    private var layerSettings: some View {
+        VStack(alignment:.leading,spacing:12) {
+            HStack {
+                Label("Высота над полом",systemImage:"arrow.up.and.down").font(.headline)
+                Spacer()
+                Button("Сбросить") { recorder.lowerCM = 50; recorder.upperCM = 180 }
+                    .font(.subheadline)
+            }
+            Stepper("От  \(recorder.lowerCM) см",value:$recorder.lowerCM,
+                    in:0...(recorder.upperCM-5),step:5)
+            Stepper("До  \(recorder.upperCM) см",value:$recorder.upperCM,
+                    in:(recorder.lowerCM+5)...350,step:5)
+            Divider()
+            Label(recorder.supportsPeopleFilter ? "Фильтр людей · ARKit" : "Только проверка по повторным кадрам",
+                  systemImage:recorder.supportsPeopleFilter ? "person.crop.circle.badge.minus" : "clock")
+                .font(.subheadline)
+            Text(recorder.appendMode ? "Высота применяется к новому скану. Прежний PNG сохраняет свой слой." :
+                    "В план попадут части стен и мебели в этом диапазоне. Пол определяется отдельно.")
+                .font(.caption).foregroundColor(.secondary)
+        }.monospacedDigit().padding().background(.thinMaterial,in:RoundedRectangle(cornerRadius:16))
     }
 
     private var manualSettings: some View {
