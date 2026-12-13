@@ -2854,6 +2854,31 @@ private struct Tracker {
     }
 }
 
+// The two taps are PNG pixels. Convert to the CSV coordinate system once,
+// then rotate ARKit displacement about the first tracked camera position.
+private struct ManualAlignment {
+    let start: CGPoint
+    let direction: CGPoint
+    private var anchor: CGPoint?
+    private var angle = 0.0
+
+    init(pixel:CGPoint, toward:CGPoint, origin:CGPoint) {
+        start = CGPoint(x:origin.x+pixel.x,y:origin.y+pixel.y)
+        direction = CGPoint(x:toward.x-pixel.x,y:toward.y-pixel.y)
+    }
+
+    mutating func project(_ position:CGPoint,forward:CGPoint) -> CGPoint? {
+        if anchor == nil {
+            guard hypot(forward.x,forward.y)>0.25, hypot(direction.x,direction.y)>0 else { return nil }
+            angle = atan2(Double(direction.y),Double(direction.x))-atan2(Double(forward.y),Double(forward.x))
+            anchor = position
+        }
+        guard let a = anchor else { return nil }
+        let dx = Double(position.x-a.x)*39.37007874, dy = Double(position.y-a.y)*39.37007874
+        return CGPoint(x:start.x+dx*cos(angle)-dy*sin(angle),y:start.y+dx*sin(angle)+dy*cos(angle))
+    }
+}
+
 private struct RelativeMotion {
     var anchor: CGPoint?
     var last = 0.0
@@ -3122,6 +3147,8 @@ private struct MapCamera {
 private struct MovingPlan: View, Animatable {
     let image: UIImage
     let reference: CGPoint?
+    let setupStart: CGPoint?
+    let setupEnd: CGPoint?
     let coverage: Bool
     let graph: RouteGraph?
     let goal: CGPoint?
@@ -3178,6 +3205,23 @@ private struct MovingPlan: View, Animatable {
                         context.fill(Path(ellipseIn:CGRect(x:p.x-6,y:p.y-6,width:12,height:12)),with:.color(.red))
                     }
                 }
+                if let start = setupStart {
+                    let a = camera.screen(start)
+                    if let end = setupEnd {
+                        let b = camera.screen(end)
+                        let angle = atan2(b.y-a.y,b.x-a.x)
+                        var arrow = Path()
+                        arrow.move(to:a); arrow.addLine(to:b)
+                        for offset in [CGFloat(-0.5),CGFloat(0.5)] {
+                            arrow.move(to:b)
+                            arrow.addLine(to:CGPoint(x:b.x-12*cos(angle+offset),y:b.y-12*sin(angle+offset)))
+                        }
+                        context.stroke(arrow,with:.color(.green),lineWidth:4)
+                    }
+                    let marker = Path(ellipseIn:CGRect(x:a.x-7,y:a.y-7,width:14,height:14))
+                    context.fill(marker,with:.color(.green))
+                    context.stroke(marker,with:.color(.white),lineWidth:2)
+                }
                 if let ref = reference {
                     let a = camera.screen(ref)
                     if let position = position {
@@ -3233,54 +3277,54 @@ private final class FieldTest: ObservableObject {
     @Published var report = ""
     private var session: ARSession?
     private var start = 0.0, first:Double?, last = 0.0
-    private var angle = 0.0, sx = 0.0, sy = 0.0
+    private var alignment: ManualAlignment?
     private var total = 0, pairs = 0, close = 0
     private var sum = 0.0, maximum = 0.0
 
-    func begin(site:String,url:URL) -> Bool {
+    func begin(site:String,pixel:CGPoint,toward:CGPoint) {
         report = ""
-        guard let data = try? Data(contentsOf:url),
-              let map = try? NSKeyedUnarchiver.unarchivedObject(ofClass:ARWorldMap.self,from:data) else {
-            status = "Для теста нужна сохранённая карта ARKit"
-            return false
-        }
         let d = UserDefaults.standard
-        angle = d.double(forKey:site+".rot") * .pi/180
-        sx = d.double(forKey:site+".sx"); sy = d.double(forKey:site+".sy")
+        let origin = CGPoint(x:d.double(forKey:site+".ox"),y:d.double(forKey:site+".oy"))
+        alignment = ManualAlignment(pixel:pixel,toward:toward,origin:origin)
         raw = ""; relative = RelativeMotion(); matches = 0; failed = 0; rejected = 0; rawSum = 0
         total = 0; pairs = 0; close = 0; sum = 0; maximum = 0; first = nil; last = 0
         let config = ARWorldTrackingConfiguration()
-        config.initialWorldMap = map
+        config.worldAlignment = .gravity
         let ar = ARSession()
         session = ar
         start = ProcessInfo.processInfo.systemUptime
-        status = "Наведите камеру на знакомое место"
+        status = "Стойте на старте, направьте телефон по стрелке"
         ar.run(config,options:[.resetTracking,.removeExistingAnchors])
-        return true
     }
 
     func sample(_ locator:Navigator) {
         let grid = locator.graph?.grid
-        guard let ar = session, let grid = grid else { return }
+        guard let ar = session else { return }
         let now = ProcessInfo.processInfo.systemUptime
 
         guard let frame = ar.currentFrame, case .normal = frame.camera.trackingState,
               now-frame.timestamp < 0.5 else {
             relative = RelativeMotion()
             reference = nil; locator.lostCamera()
-            status = "ARKit ищет привязку · покажите знакомый участок"
+            status = "ARKit · ждём отслеживания, оставайтесь на месте"
             return
         }
         guard frame.timestamp > last else { return }
         last = frame.timestamp
-        let t = frame.camera.transform.columns.3
+        let columns = frame.camera.transform.columns
+        let t = columns.3
+        let position = CGPoint(x:Double(t.x),y:Double(t.z))
+        // Optical axis in portrait. For a nearly horizontal screen use its top edge.
+        var forward = CGPoint(x:-Double(columns.2.x),y:-Double(columns.2.z))
+        if hypot(forward.x,forward.y)<0.4 {
+            forward = CGPoint(x:Double(columns.1.x),y:Double(columns.1.z))
+        }
+        guard let p = alignment?.project(position,forward:forward), let grid = grid else { return }
         if locator.assisted {
             locator.relativeStep = relative.consume(CGPoint(x:Double(t.x),y:Double(t.z)),frame.timestamp)
         }
         let point = locator.point
         if point != nil && first == nil { first = now-start }
-        let x = Double(t.x)*39.37007874, y = Double(t.z)*39.37007874
-        let p = CGPoint(x:sx+x*cos(angle)-y*sin(angle),y:sy+x*sin(angle)+y*cos(angle))
         reference = p; total += 1
         guard let point = point else { status = "ARKit готов · ждём синюю точку"; return }
         let error = distance(point,p)*0.0254
@@ -3304,6 +3348,14 @@ private final class FieldTest: ObservableObject {
 private struct NavigationPanel: View {
     @StateObject private var test = FieldTest()
     @State private var mode = 0
+    @State private var startPixel:CGPoint?
+    @State private var toward:CGPoint?
+    private var setup:Bool { testing && !locator.running }
+    private var instruction:String {
+        if startPixel == nil { return "1. Коснитесь места старта на плане" }
+        if toward == nil { return "2. Укажите точку впереди по направлению телефона" }
+        return "Встаньте на старт и направьте телефон по стрелке"
+    }
     private var testing:Bool { mode != 0 }
     @State private var coverage = false
     private let tick = Timer.publish(every:0.2,on:.main,in:.common).autoconnect()
@@ -3315,8 +3367,15 @@ private struct NavigationPanel: View {
     private func map(_ image:UIImage) -> some View {
         let tracking = follow && locator.point != nil
         let span = min(40,max(3,meters/pinch))
-        return MovingPlan(image:image,reference:test.reference,coverage:coverage,graph:locator.graph,goal:locator.goal,line:locator.line,
+        return MovingPlan(image:image,reference:test.reference,
+                          setupStart:setup ? startPixel : nil,setupEnd:setup ? toward : nil,coverage:coverage,graph:locator.graph,goal:locator.goal,line:locator.line,
                           position:locator.point,following:tracking,meters:span,focus:locator.point ?? .zero) { target in
+            if setup {
+                if let start = startPixel {
+                    if distance(start,target)>2 { toward = target }
+                } else { startPixel = target }
+                return
+            }
             guard let graph = locator.graph, let i = graph.nearest(target,limit:48) else { return }
             locator.goal = graph.nodes[i]
             locator.route()
@@ -3381,7 +3440,12 @@ private struct NavigationPanel: View {
                         Text("ARKit + DTW").tag(2)
                     }.pickerStyle(.segmented)
                     if testing {
-                        Text(mode == 2 ? "Камера измеряет путь и повороты · старт по DTW" : "Независимые шаги + DTW · камера только для сравнения").font(.caption)
+                        HStack {
+                            Text(instruction)
+                            Spacer()
+                            Button("Сбросить") { startPixel = nil; toward = nil }
+                        }.font(.subheadline)
+                        Text(mode == 2 ? "ARKit измеряет движение · синий старт по DTW" : "Синий маршрут независим от ARKit").font(.caption)
                     }
                     Stepper("Ширина человека · \(bodyWidth) см",value:$bodyWidth,in:0...90,step:5)
                     if mode != 2 { Stepper("Длина шага · \(locator.cm) см",value:$locator.cm,in:40...100,step:5) }
@@ -3390,7 +3454,7 @@ private struct NavigationPanel: View {
                     Label(locator.point == nil ? "Поиск" : (locator.strong ? "Уверенная привязка" : "Приблизительно"),
                           systemImage:"circle.fill")
                         .foregroundColor(locator.point == nil ? .red : (locator.strong ? .green : .orange))
-                    if mode == 2 { Text("Зелёный • ARKit    Синий • навигация").font(.caption) }
+                    if testing { Text("Зелёный • ARKit    Синий • навигация").font(.caption) }
                     else { Text(locator.calibrated ? "Смещения датчиков учтены" : "Для калибровки замрите на 3 секунды")
                         .font(.caption) }
                 }
@@ -3402,14 +3466,17 @@ private struct NavigationPanel: View {
                 Button(locator.running ? "Остановить" : "Определить положение") {
                     if locator.running { test.finish(); locator.stop() }
                     else {
-                        if testing && !test.begin(site:recorder.siteName,url:recorder.siteFile("worldmap")) { return }
+                        if testing {
+                            guard let p = startPixel, let b = toward else { return }
+                            test.begin(site:recorder.siteName,pixel:p,toward:b)
+                        }
                         if !testing { test.status = ""; test.report = "" }
                         locator.assisted = mode == 2
                         locator.compare = testing ? test.evaluator() : nil
                         coverage = false; follow = !testing; locator.start(site:recorder.siteName,folder:recorder.siteFile("plan.png").deletingLastPathComponent(),image:image)
                         if !locator.running { test.finish() }
                     }
-                }.buttonStyle(.borderedProminent)
+                }.buttonStyle(.borderedProminent).disabled(setup && toward == nil)
                 if !locator.running {
                     Text("Телефон перед собой · CSV должны быть привязаны к плану").font(.caption).foregroundColor(.secondary)
                 }
@@ -3417,7 +3484,10 @@ private struct NavigationPanel: View {
                 Text("Выберите объект с сохранённой картой на вкладке «Сканер».")
             }
         }.multilineTextAlignment(.center).padding()
-        .onAppear { image = UIImage(contentsOfFile:recorder.siteFile("plan.png").path) }
+        .onAppear {
+            startPixel = nil; toward = nil
+            image = UIImage(contentsOfFile:recorder.siteFile("plan.png").path)
+        }
         .onReceive(tick) { _ in
             if locator.running && testing {
                 test.sample(locator)
