@@ -19,6 +19,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
 
     @Published var isRecording = false
     @Published var pointsCount = 0
+    @Published var routePoints: [CGPoint] = []
     @Published var currentPos = "estX: 0 | estY: 0"
     @Published var trackingStatus = "Ожидание запуска..."
     @Published var isTrackingGood = false
@@ -33,6 +34,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
 
     private var logLines: [String] = []
     private var activeRecording: UUID?
+    private var lastRecordedPoint: CGPoint?
     private var latestPose: (x: Double, y: Double, z: Double) = (0, 0, 0)
     private var rawMag: (x: Double, y: Double, z: Double) = (0, 0, 0)
     private var headings: (trueH: Double, magH: Double) = (0, 0)
@@ -70,12 +72,14 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         let recording = UUID()
         lock.lock()
         logLines = [header]
+        lastRecordedPoint = nil
         latestPose = (0, 0, 0)
         rawMag = (0, 0, 0)
         activeRecording = recording
         lock.unlock()
 
         pointsCount = 0
+        routePoints = []
         fileURL = nil
         saveError = nil
         isTrackingGood = false
@@ -177,11 +181,13 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                     self.lock.unlock()
                     return
                 }
+                let point = CGPoint(x: CGFloat(estX), y: CGFloat(estY))
                 self.logLines.append(line)
+                self.lastRecordedPoint = point
                 let count = self.logLines.count - 1
                 self.lock.unlock()
 
-                if count % 5 == 0 {
+                if count == 1 || count % 5 == 0 {
                     DispatchQueue.main.async {
                         self.lock.lock()
                         let isCurrent = self.activeRecording == recording
@@ -189,6 +195,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                         guard isCurrent else { return }
                         self.pointsCount = count
                         self.currentPos = "estX: \(estX) | estY: \(estY)"
+                        self.appendRoutePoint(point)
                     }
                 }
             }
@@ -200,6 +207,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         lock.lock()
         activeRecording = nil
         let lines = logLines
+        let finalPoint = lastRecordedPoint
         logLines = []
         lock.unlock()
 
@@ -208,7 +216,17 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         motionManager.stopMagnetometerUpdates()
         locationManager.stopUpdatingHeading()
         pointsCount = lines.count - 1
+        if let finalPoint {
+            appendRoutePoint(finalPoint)
+            currentPos = "estX: \(Int(finalPoint.x)) | estY: \(Int(finalPoint.y))"
+        }
         saveToFile(lines)
+    }
+
+    private func appendRoutePoint(_ point: CGPoint) {
+        if routePoints.last != point {
+            routePoints.append(point)
+        }
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
@@ -446,6 +464,7 @@ struct ContentView: View {
             planError = "Выберите изображение плана, например PNG или JPEG."
             return
         }
+        recorder.routePoints = []
         planImage = image
         planError = nil
         planTool = .start
@@ -488,9 +507,22 @@ private struct ImportedPlanView: View {
                             path.addLine(to: tip)
                         }
                         .stroke(Color.blue, lineWidth: 3 / zoom)
-                        Circle().fill(Color.green)
-                            .frame(width: 10 / zoom, height: 10 / zoom)
+                        Circle().fill(Color.blue)
+                            .frame(width: 8 / zoom, height: 8 / zoom)
                             .position(start)
+                        if let current = recorder.routePoints.last {
+                            Path { path in
+                                path.addLines(recorder.routePoints)
+                            }
+                            .applying(CGAffineTransform(scaleX: scale, y: scale))
+                            .stroke(Color.red, style: StrokeStyle(lineWidth: 3 / zoom,
+                                                                  lineCap: .round, lineJoin: .round))
+                            Circle()
+                                .fill(Color.green)
+                                .overlay { Circle().strokeBorder(Color.white, lineWidth: 1.5 / zoom) }
+                                .frame(width: 12 / zoom, height: 12 / zoom)
+                                .position(x: current.x * scale, y: current.y * scale)
+                        }
                     }
                     .clipped()
                     .allowsHitTesting(false)
