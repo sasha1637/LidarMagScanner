@@ -4,6 +4,8 @@ import RealityKit
 import CoreMotion
 import CoreLocation
 import QuickLook
+import PhotosUI
+import UniformTypeIdentifiers
 import Combine
 
 class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocationManagerDelegate {
@@ -51,6 +53,9 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
 
     func startPreview() {
         let config = ARWorldTrackingConfiguration()
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            config.frameSemantics.insert(.sceneDepth)
+        }
         arSession.run(config, options: [.resetTracking, .removeExistingAnchors])
     }
 
@@ -289,6 +294,11 @@ private struct ARCameraPreviewView: UIViewRepresentable {
 
 struct ContentView: View {
     @StateObject private var recorder = LidarMagRecorder()
+    @State private var planImage: UIImage?
+    @State private var selectedPhoto: PhotosPickerItem?
+    @State private var showPlanImporter = false
+    @State private var planError: String?
+    @State private var planTool: PlanTool = .start
 
     var body: some View {
         NavigationStack {
@@ -308,6 +318,8 @@ struct ContentView: View {
                     }
                     .font(.footnote.monospacedDigit())
                 }
+
+                planSection
 
                 Section("Площадка") {
                     TextField("Название площадки", text: $recorder.siteName)
@@ -353,9 +365,33 @@ struct ContentView: View {
                         }
                     }
                     NavigationLink("Все записи") {
-                        CSVHistory()
+                        CSVHistory { url in
+                            if recorder.fileURL == url { recorder.fileURL = nil }
+                        }
                     }
                     .disabled(recorder.isRecording)
+                }
+            }
+            .fileImporter(isPresented: $showPlanImporter, allowedContentTypes: [.image]) { result in
+                do {
+                    let url = try result.get()
+                    selectedPhoto = nil
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    loadPlan(try Data(contentsOf: url))
+                } catch {
+                    planError = "Не удалось открыть план. \(error.localizedDescription)"
+                }
+            }
+            .task(id: selectedPhoto) {
+                guard let selectedPhoto else { return }
+                do {
+                    let data = try await selectedPhoto.loadTransferable(type: Data.self)
+                    guard !Task.isCancelled else { return }
+                    loadPlan(data)
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    planError = "Не удалось открыть фото плана. \(error.localizedDescription)"
                 }
             }
             .navigationTitle("Сбор данных")
@@ -369,17 +405,167 @@ struct ContentView: View {
             }
         }
     }
+
+    private var planSection: some View {
+        Section("Готовый план") {
+            if let planImage {
+                Picker("Точка на плане", selection: $planTool) {
+                    Text("Старт").tag(PlanTool.start)
+                    Text("Направление").tag(PlanTool.direction)
+                }
+                .pickerStyle(.segmented)
+                .disabled(recorder.isRecording)
+                ImportedPlanView(image: planImage, recorder: recorder, tool: $planTool)
+                    .id(ObjectIdentifier(planImage))
+                    .frame(height: 280)
+            }
+
+            HStack {
+                Button {
+                    showPlanImporter = true
+                } label: {
+                    Label("Из файлов", systemImage: "folder")
+                }
+                PhotosPicker(selection: $selectedPhoto, matching: .images) {
+                    Label("Из фото", systemImage: "photo")
+                }
+            }
+            .buttonStyle(.borderless)
+            .disabled(recorder.isRecording)
+
+            if let planError {
+                Text(planError).foregroundStyle(Color.red)
+            }
+        }
+    }
+
+    private func loadPlan(_ data: Data?) {
+        guard !recorder.isRecording else { return }
+        guard let data, let image = UIImage(data: data), image.size.width > 0,
+              image.size.height > 0 else {
+            planError = "Выберите изображение плана, например PNG или JPEG."
+            return
+        }
+        planImage = image
+        planError = nil
+        planTool = .start
+    }
+}
+
+private enum PlanTool: Hashable {
+    case start
+    case direction
+}
+
+private struct ImportedPlanView: View {
+    let image: UIImage
+    @ObservedObject var recorder: LidarMagRecorder
+    @Binding var tool: PlanTool
+    @State private var zoom: CGFloat = 1
+    @State private var pinchStart: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var dragStart: CGSize = .zero
+
+    var body: some View {
+        GeometryReader { geometry in
+            let imageWidth = image.size.width * image.scale
+            let imageHeight = image.size.height * image.scale
+            let scale = min(geometry.size.width / imageWidth, geometry.size.height / imageHeight)
+            let start = CGPoint(x: CGFloat(recorder.startEstX) * scale,
+                                y: CGFloat(recorder.startEstY) * scale)
+            let heading = (recorder.mapRotationDeg - 90) * .pi / 180
+            let markerLength = 24 / zoom
+            let tip = CGPoint(x: start.x + CGFloat(cos(heading)) * markerLength,
+                              y: start.y + CGFloat(sin(heading)) * markerLength)
+
+            Image(uiImage: image)
+                .resizable()
+                .frame(width: imageWidth * scale, height: imageHeight * scale)
+                .overlay {
+                    ZStack(alignment: .topLeading) {
+                        Path { path in
+                            path.move(to: start)
+                            path.addLine(to: tip)
+                        }
+                        .stroke(Color.blue, lineWidth: 3 / zoom)
+                        Circle().fill(Color.green)
+                            .frame(width: 10 / zoom, height: 10 / zoom)
+                            .position(start)
+                    }
+                    .clipped()
+                    .allowsHitTesting(false)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { point in
+                    guard !recorder.isRecording, scale > 0 else { return }
+                    setReference(x: point.x / scale, y: point.y / scale)
+                }
+                .scaleEffect(zoom)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .offset(offset)
+                .simultaneousGesture(MagnificationGesture()
+                    .onChanged { zoom = min(8, max(1, pinchStart * $0)) }
+                    .onEnded { _ in
+                        pinchStart = zoom
+                        if zoom == 1 { resetView() }
+                    })
+                .simultaneousGesture(DragGesture(minimumDistance: 8)
+                    .onChanged {
+                        guard zoom > 1 else { return }
+                        offset = CGSize(width: dragStart.width + $0.translation.width,
+                                        height: dragStart.height + $0.translation.height)
+                    }
+                    .onEnded { _ in dragStart = offset })
+        }
+        .background(Color.secondary.opacity(0.1))
+        .clipped()
+        .overlay(alignment: .topTrailing) {
+            if zoom > 1 || offset != .zero {
+                Button("Сбросить масштаб", action: resetView)
+                    .buttonStyle(.bordered)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                    .padding(6)
+            }
+        }
+    }
+
+    private func setReference(x: CGFloat, y: CGFloat) {
+        switch tool {
+        case .start:
+            recorder.startEstX = Double(x.rounded())
+            recorder.startEstY = Double(y.rounded())
+            tool = .direction
+        case .direction:
+            let dx = Double(x) - recorder.startEstX
+            let dy = Double(y) - recorder.startEstY
+            guard hypot(dx, dy) > 1 else { return }
+            let degrees = (atan2(dy, dx) * 180 / .pi + 90).rounded()
+            recorder.mapRotationDeg = (degrees + 360).truncatingRemainder(dividingBy: 360)
+        }
+    }
+
+    private func resetView() {
+        zoom = 1
+        pinchStart = 1
+        offset = .zero
+        dragStart = .zero
+    }
 }
 
 private struct CSVHistory: View {
+    let didDelete: (URL) -> Void
     @State private var files: [URL] = []
     @State private var preview: URL?
     @State private var error: String?
+    @State private var pendingDeletion: URL?
+    @State private var showDeleteConfirmation = false
 
     var body: some View {
         List {
-            if files.isEmpty {
-                Text(error ?? "Записей пока нет").foregroundStyle(.secondary)
+            if let error {
+                Text(error).foregroundStyle(Color.red)
+            } else if files.isEmpty {
+                Text("Записей пока нет").foregroundStyle(.secondary)
             }
             ForEach(files, id: \.self) { url in
                 HStack {
@@ -393,7 +579,21 @@ private struct CSVHistory: View {
                     }
                 }
                 .buttonStyle(.borderless)
+                .swipeActions(allowsFullSwipe: false) {
+                    Button(role: .destructive) {
+                        pendingDeletion = url
+                        showDeleteConfirmation = true
+                    } label: {
+                        Label("Удалить", systemImage: "trash")
+                    }
+                }
             }
+        }
+        .confirmationDialog("Удалить запись?", isPresented: $showDeleteConfirmation,
+                            titleVisibility: .visible, presenting: pendingDeletion) { url in
+            Button("Удалить CSV", role: .destructive) { delete(url) }
+        } message: { url in
+            Text(url.lastPathComponent)
         }
         .navigationTitle("Записи CSV")
         .quickLookPreview($preview)
@@ -404,14 +604,27 @@ private struct CSVHistory: View {
         let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         do {
             let entries = try FileManager.default.contentsOfDirectory(
-                at: folder, includingPropertiesForKeys: [.contentModificationDateKey],
+                at: folder, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
                 options: .skipsHiddenFiles
             )
-            files = entries.filter { $0.pathExtension.lowercased() == "csv" }
+            files = entries.filter { url in
+                url.pathExtension.lowercased() == "csv"
+                    && (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            }
                 .sorted { modificationDate($0) > modificationDate($1) }
             error = nil
         } catch {
             self.error = "Не удалось открыть список записей. \(error.localizedDescription)"
+        }
+    }
+
+    private func delete(_ url: URL) {
+        do {
+            try FileManager.default.removeItem(at: url)
+            didDelete(url)
+            reload()
+        } catch {
+            self.error = "Не удалось удалить CSV. \(error.localizedDescription)"
         }
     }
 
