@@ -8,22 +8,39 @@ import PhotosUI
 import UniformTypeIdentifiers
 import Combine
 
+enum TrackingCourseMode: String, CaseIterable, Identifiable {
+    case roomCourse = "Курс помещения"
+    case arkitAxes = "Оси ARKit"
+    var id: String { rawValue }
+}
+
 class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocationManagerDelegate {
     let arSession = ARSession()
     private let motionManager = CMMotionManager()
     private let locationManager = CLLocationManager()
     private let motionQueue = OperationQueue()
 
-    // Коэффициент перевода метров в дюймы (1 м = 39.37007874 дюйма = 39.37007874 пикселя)
+    // 1 м = 39.37007874 дюйма (= 39.37007874 px на плане)
     private let metersToInches = 39.37007874
+
+    // Пороги детектора шага + страховка по смещению ARKit
+    private let minStepDistance: Double = 0.40       // м: отсекает топтание на месте
+    private let maxStepDistance: Double = 1.10       // м: страховка от пропуска мягкого шага
+    private let accelThresholdG: Double = 0.30       // g: проекция userAcceleration на гравитацию
+    private let minStepInterval: TimeInterval = 0.35 // с: защита от двойного срабатывания
 
     @Published var isRecording = false
     @Published var pointsCount = 0
+    @Published var stepsCount = 0
     @Published var currentPos = "estX: 0 | estY: 0"
     @Published var trackingStatus = "Ожидание запуска..."
     @Published var isTrackingGood = false
     @Published var fileURL: URL?
     @Published private(set) var saveError: String?
+
+    // Частота записи датчиков (50 или 100 Гц) и режим расчёта курса
+    @Published var sampleRateHz: Double = 50
+    @Published var courseMode: TrackingCourseMode = .roomCourse
 
     // Привязка исходных координат ARKit к системе координат площадки
     @Published var startEstX: Double = 0
@@ -31,11 +48,27 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
     @Published var mapRotationDeg: Double = 0
     @Published var siteName: String = "my"
 
+    // Точки обхода помещения (в координатах плана, дюймы/пиксели)
+    @Published var hasPlan = false
+    @Published var waypoints: [CGPoint] = []
+    @Published var activeWaypointIndex = 0
+    @Published var recordedTrack: [CGPoint] = []
+
     private var logLines: [String] = []
     private var activeRecording: UUID?
     private var latestPose: (x: Double, y: Double, z: Double) = (0, 0, 0)
+    private var heldPose: (x: Double, y: Double, z: Double) = (0, 0, 0)
+    private var lastStepTime: TimeInterval = -1
     private var rawMag: (x: Double, y: Double, z: Double) = (0, 0, 0)
     private var headings: (trueH: Double, magH: Double) = (0, 0)
+    private var lockedWaypointIndex: Int = -1
+
+    // Состояние курсового интегратора (курс помещения)
+    private var roomX: Double = 0
+    private var roomY: Double = 0
+    private var basePlanHeadingRad: Double = -.pi / 2
+    private var segmentStartYaw: Double?
+    private var latestYaw: Double = 0
     private let lock = NSLock()
 
     private let dateFormatter: DateFormatter = {
@@ -59,42 +92,131 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
         arSession.run(config, options: [.resetTracking, .removeExistingAnchors])
     }
 
+    /// Угол отрезка плана в радианах (экранная система: +X вправо, +Y вниз)
+    private func segmentHeadingRad(forTargetIndex idx: Int,
+                                   startPoint: CGPoint,
+                                   planWaypoints: [CGPoint],
+                                   fallbackDeg: Double) -> Double {
+        guard idx >= 0, idx < planWaypoints.count else {
+            return (fallbackDeg - 90.0) * .pi / 180.0
+        }
+        let origin = idx == 0 ? startPoint : planWaypoints[idx - 1]
+        let target = planWaypoints[idx]
+        let dx = Double(target.x - origin.x)
+        let dy = Double(target.y - origin.y)
+        guard hypot(dx, dy) > 1 else {
+            return (fallbackDeg - 90.0) * .pi / 180.0
+        }
+        return atan2(dy, dx)
+    }
+
+    /// Синхронизирует отображаемый угол mapRotationDeg с первым отрезком плана
+    func syncRotationFromFirstWaypoint() {
+        guard hasPlan, let first = waypoints.first else { return }
+        let dx = Double(first.x) - startEstX
+        let dy = Double(first.y) - startEstY
+        guard hypot(dx, dy) > 1 else { return }
+        let degrees = (atan2(dy, dx) * 180.0 / .pi + 90.0).rounded()
+        mapRotationDeg = (degrees + 360.0).truncatingRemainder(dividingBy: 360.0)
+    }
+
+    /// Переход к следующей точке обхода прямо во время записи с перезахватом угла отрезка
+    func advanceWaypoint() {
+        guard hasPlan, !waypoints.isEmpty else { return }
+        let next = min(activeWaypointIndex + 1, waypoints.count - 1)
+        activeWaypointIndex = next
+        let startPt = CGPoint(x: startEstX, y: startEstY)
+        let wpCopy = waypoints
+        let fallback = mapRotationDeg
+
+        lock.lock()
+        lockedWaypointIndex = next
+        basePlanHeadingRad = segmentHeadingRad(forTargetIndex: next,
+                                               startPoint: startPt,
+                                               planWaypoints: wpCopy,
+                                               fallbackDeg: fallback)
+        segmentStartYaw = latestYaw
+        lock.unlock()
+    }
+
+    func undoLastWaypoint() {
+        guard !waypoints.isEmpty else { return }
+        waypoints.removeLast()
+        activeWaypointIndex = min(activeWaypointIndex, max(0, waypoints.count - 1))
+        syncRotationFromFirstWaypoint()
+    }
+
+    func clearWaypoints() {
+        waypoints.removeAll()
+        activeWaypointIndex = 0
+    }
+
     func start() {
         guard !isRecording else { return }
         locationManager.requestWhenInUseAuthorization()
         locationManager.startUpdatingHeading()
 
+        let usePlan = hasPlan
+        let wpCopy = waypoints
+        let initialWp = (usePlan && !wpCopy.isEmpty) ? 0 : -1
+        activeWaypointIndex = max(0, initialWp)
+        recordedTrack = usePlan ? [CGPoint(x: startEstX, y: startEstY)] : []
+
+        if usePlan && !wpCopy.isEmpty {
+            syncRotationFromFirstWaypoint()
+        }
+
+        let offsetX = startEstX
+        let offsetY = startEstY
+        let selectedCourseMode = courseMode
+        let startPt = CGPoint(x: offsetX, y: offsetY)
+        let initialHeading = segmentHeadingRad(forTargetIndex: initialWp,
+                                               startPoint: startPt,
+                                               planWaypoints: usePlan ? wpCopy : [],
+                                               fallbackDeg: mapRotationDeg)
+
+        let angleRad = mapRotationDeg * .pi / 180.0
+        let cosA = cos(angleRad)
+        let sinA = sin(angleRad)
+        let rateHz = sampleRateHz == 100 ? 100.0 : 50.0
+        let interval = 1.0 / rateHz
+
         let deviceModel = getDeviceIdentifier()
-        let header = "Timestamp,accelX(g),accelY(g),accelZ(g),accelUserX(g),accelUserY(g),accelUserZ(g),gyroX(rad/s),gyroY(rad/s),gyroZ(rad/s),Roll(rads),Pitch(rads),Yaw(rads),TrueMagHeadingº,MagHeadingº,calMagX(µT),calMagY(µT),calMagZ(µT),rawMagX(µT),rawMagY(µT),rawMagZ(µT),qX,qY,qZ,qW,estX,estY,Pressure(kPa), relative Alt(m),(Device: \(deviceModel)) (Site: \(siteName))"
+        let modeLabel = usePlan ? "plan" : "sensors"
+        let courseLabel = selectedCourseMode == .roomCourse ? "room" : "arkit"
+        let header = "Timestamp,accelX(g),accelY(g),accelZ(g),accelUserX(g),accelUserY(g),accelUserZ(g),gyroX(rad/s),gyroY(rad/s),gyroZ(rad/s),Roll(rads),Pitch(rads),Yaw(rads),TrueMagHeadingº,MagHeadingº,calMagX(µT),calMagY(µT),calMagZ(µT),rawMagX(µT),rawMagY(µT),rawMagZ(µT),qX,qY,qZ,qW,estX,estY,waypointIndex,Pressure(kPa),relative Alt(m),isStep,(Device: \(deviceModel)) (Site: \(siteName)) (Mode: \(modeLabel)) (Course: \(courseLabel)) (Hz: \(Int(rateHz)))"
 
         let recording = UUID()
         lock.lock()
         logLines = [header]
         latestPose = (0, 0, 0)
+        heldPose = (0, 0, 0)
+        lastStepTime = -1
         rawMag = (0, 0, 0)
+        lockedWaypointIndex = initialWp
+        roomX = offsetX
+        roomY = offsetY
+        basePlanHeadingRad = initialHeading
+        segmentStartYaw = nil
+        latestYaw = 0
         activeRecording = recording
         lock.unlock()
 
         pointsCount = 0
+        stepsCount = 0
         fileURL = nil
         saveError = nil
         isTrackingGood = false
         trackingStatus = "Инициализация трекинга…"
-
-        let offsetX = startEstX
-        let offsetY = startEstY
-        currentPos = "estX: — | estY: —"
-        let angleRad = mapRotationDeg * .pi / 180.0
-        let cosA = cos(angleRad)
-        let sinA = sin(angleRad)
+        currentPos = "estX: \(Int(round(offsetX))) | estY: \(Int(round(offsetY)))"
 
         startPreview()
         motionQueue.maxConcurrentOperationCount = 1
         isRecording = true
 
-        // Запуск сырого некалиброванного магнитометра (50 Гц)
+        // Сырой некалиброванный магнитометр (50 или 100 Гц)
         if motionManager.isMagnetometerAvailable {
-            motionManager.magnetometerUpdateInterval = 0.02
+            motionManager.magnetometerUpdateInterval = interval
             motionManager.startMagnetometerUpdates(to: motionQueue) { [weak self] data, _ in
                 guard let self = self, let m = data?.magneticField else { return }
                 self.lock.lock()
@@ -105,38 +227,80 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
             }
         }
 
-        // Запрашиваем у Core Motion частоту 50 Гц.
+        // DeviceMotion (50 или 100 Гц) с удержанием координат между шагами (sample-and-hold)
         if motionManager.isDeviceMotionAvailable {
-            motionManager.deviceMotionUpdateInterval = 0.02
+            motionManager.deviceMotionUpdateInterval = interval
             motionManager.startDeviceMotionUpdates(using: .xArbitraryCorrectedZVertical, to: motionQueue) { [weak self] motion, _ in
                 guard let self = self, let m = motion else { return }
 
+                let now = m.timestamp
                 let ts = self.dateFormatter.string(from: Date())
+                let yaw = m.attitude.yaw
+
+                // Проекция пользовательского ускорения на вектор гравитации (не зависит от наклона телефона)
+                let verticalAccel = abs(
+                    m.userAcceleration.x * m.gravity.x +
+                    m.userAcceleration.y * m.gravity.y +
+                    m.userAcceleration.z * m.gravity.z
+                )
 
                 self.lock.lock()
                 guard self.activeRecording == recording else {
                     self.lock.unlock()
                     return
                 }
-                let pos = self.latestPose
+                self.latestYaw = yaw
+                if self.segmentStartYaw == nil {
+                    self.segmentStartYaw = yaw
+                }
+                let startYaw = self.segmentStartYaw ?? yaw
+                let baseHeading = self.basePlanHeadingRad
+
+                let livePos = self.latestPose
+                let movedXZ = hypot(livePos.x - self.heldPose.x, livePos.z - self.heldPose.z)
+                let intervalOK = self.lastStepTime < 0 || (now - self.lastStepTime) >= self.minStepInterval
+                let isStepPeak = verticalAccel >= self.accelThresholdG && intervalOK
+
+                let isStep: Int
+                if (isStepPeak && movedXZ >= self.minStepDistance) || movedXZ >= self.maxStepDistance {
+                    self.heldPose = livePos
+                    self.lastStepTime = now
+                    isStep = 1
+
+                    if selectedCourseMode == .roomCourse {
+                        let deltaYaw = yaw - startYaw
+                        let planHeading = baseHeading - deltaYaw
+                        let stepInches = movedXZ * self.metersToInches
+                        self.roomX += cos(planHeading) * stepInches
+                        self.roomY += sin(planHeading) * stepInches
+                    }
+                } else {
+                    isStep = 0
+                }
+
+                let pos = self.heldPose
+                let curRoomX = self.roomX
+                let curRoomY = self.roomY
                 let rMag = self.rawMag
                 let hdg = self.headings
+                let wpIdx = self.lockedWaypointIndex
                 self.lock.unlock()
 
-                // Смещение в дюймах от старта (в ARKit -Z это движение вперёд, +X — вправо)
-                let dx = pos.x * self.metersToInches
-                let dy = pos.z * self.metersToInches
+                let estXDouble: Double
+                let estYDouble: Double
+                if selectedCourseMode == .roomCourse {
+                    estXDouble = curRoomX
+                    estYDouble = curRoomY
+                } else {
+                    let dx = pos.x * self.metersToInches
+                    let dy = pos.z * self.metersToInches
+                    estXDouble = offsetX + (dx * cosA - dy * sinA)
+                    estYDouble = offsetY + (dx * sinA + dy * cosA)
+                }
 
-                // Поворот вектора движения под ориентацию карты
-                let rotX = dx * cosA - dy * sinA
-                let rotY = dx * sinA + dy * cosA
-
-                let estXDouble = offsetX + rotX
-                let estYDouble = offsetY + rotY
                 let estX = Int(round(estXDouble))
                 let estY = Int(round(estYDouble))
 
-                // Полное и пользовательское ускорение
                 let accX = m.userAcceleration.x + m.gravity.x
                 let accY = m.userAcceleration.y + m.gravity.y
                 let accZ = m.userAcceleration.z + m.gravity.z
@@ -145,14 +309,12 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 let uAccY = m.userAcceleration.y
                 let uAccZ = m.userAcceleration.z
 
-                // Гироскоп, углы Эйлера, магнитометр и кватернионы
                 let gx = m.rotationRate.x
                 let gy = m.rotationRate.y
                 let gz = m.rotationRate.z
 
                 let roll = m.attitude.roll
                 let pitch = m.attitude.pitch
-                let yaw = m.attitude.yaw
 
                 let cMagX = m.magneticField.field.x
                 let cMagY = m.magneticField.field.y
@@ -160,7 +322,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
 
                 let q = m.attitude.quaternion
 
-                let line = String(format: "%@,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.4f,%.4f,%.4f,%.4f,%.4f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%d,%d,0.0000,0.0000,",
+                let line = String(format: "%@,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.4f,%.4f,%.4f,%.4f,%.4f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%d,%d,%d,0.0000,0.0000,%d,",
                                   ts,
                                   accX, accY, accZ,
                                   uAccX, uAccY, uAccZ,
@@ -170,7 +332,7 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                                   cMagX, cMagY, cMagZ,
                                   rMag.x, rMag.y, rMag.z,
                                   q.x, q.y, q.z, q.w,
-                                  estX, estY)
+                                  estX, estY, wpIdx, isStep)
 
                 self.lock.lock()
                 guard self.activeRecording == recording else {
@@ -181,14 +343,21 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
                 let count = self.logLines.count - 1
                 self.lock.unlock()
 
-                if count % 5 == 0 {
+                let uiStride = rateHz == 100 ? 10 : 5
+                if isStep == 1 || count % uiStride == 0 {
                     DispatchQueue.main.async {
                         self.lock.lock()
                         let isCurrent = self.activeRecording == recording
                         self.lock.unlock()
                         guard isCurrent else { return }
                         self.pointsCount = count
+                        if isStep == 1 {
+                            self.stepsCount += 1
+                        }
                         self.currentPos = "estX: \(estX) | estY: \(estY)"
+                        if usePlan && isStep == 1 {
+                            self.recordedTrack.append(CGPoint(x: estXDouble, y: estYDouble))
+                        }
                     }
                 }
             }
@@ -265,7 +434,8 @@ class LidarMagRecorder: NSObject, ObservableObject, ARSessionDelegate, CLLocatio
 
     private func uniqueBase() -> String {
         let site = siteName.replacingOccurrences(of: "/", with: "-")
-        return "ALB_\(site)_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(6))"
+        let hz = sampleRateHz == 100 ? 100 : 50
+        return "ALB_\(site)_\(hz)Hz_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(6))"
     }
 
     private func saveToFile(_ lines: [String]) {
@@ -314,14 +484,32 @@ struct ContentView: View {
                     HStack {
                         Text(recorder.currentPos)
                         Spacer()
-                        Text("Строк: \(recorder.pointsCount)")
+                        Text("Шагов: \(recorder.stepsCount) | Строк: \(recorder.pointsCount)")
                     }
                     .font(.footnote.monospacedDigit())
+                    Text(planImage == nil
+                         ? "Режим: без плана (\(recorder.courseMode.rawValue), \(Int(recorder.sampleRateHz)) Гц)"
+                         : "Режим: по плану, точек: \(recorder.waypoints.count) (\(recorder.courseMode.rawValue), \(Int(recorder.sampleRateHz)) Гц)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 planSection
 
-                Section("Площадка") {
+                Section("Площадка и частота") {
+                    Picker("Курс движения", selection: $recorder.courseMode) {
+                        ForEach(TrackingCourseMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Picker("Частота датчиков", selection: $recorder.sampleRateHz) {
+                        Text("50 Гц").tag(50.0)
+                        Text("100 Гц").tag(100.0)
+                    }
+                    .pickerStyle(.segmented)
+
                     TextField("Название площадки", text: $recorder.siteName)
                     LabeledContent("Старт X, дюймы") {
                         TextField("0", value: $recorder.startEstX, format: .number)
@@ -342,6 +530,16 @@ struct ContentView: View {
                 .disabled(recorder.isRecording)
 
                 Section {
+                    if recorder.isRecording && recorder.hasPlan && !recorder.waypoints.isEmpty {
+                        Button {
+                            recorder.advanceWaypoint()
+                        } label: {
+                            Label("Следующая точка (\(recorder.activeWaypointIndex + 1)/\(recorder.waypoints.count))",
+                                  systemImage: "flag.checkered")
+                        }
+                        .disabled(recorder.activeWaypointIndex >= recorder.waypoints.count - 1)
+                    }
+
                     Button {
                         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                                         to: nil, from: nil, for: nil)
@@ -407,17 +605,32 @@ struct ContentView: View {
     }
 
     private var planSection: some View {
-        Section("Готовый план") {
+        Section("Готовый план (необязательно)") {
             if let planImage {
-                Picker("Точка на плане", selection: $planTool) {
+                Picker("Инструмент", selection: $planTool) {
                     Text("Старт").tag(PlanTool.start)
-                    Text("Направление").tag(PlanTool.direction)
+                    Text("Точки обхода").tag(PlanTool.waypoint)
+                    Text("Угол вручную").tag(PlanTool.direction)
                 }
                 .pickerStyle(.segmented)
                 .disabled(recorder.isRecording)
+
                 ImportedPlanView(image: planImage, recorder: recorder, tool: $planTool)
                     .id(ObjectIdentifier(planImage))
                     .frame(height: 280)
+
+                HStack {
+                    Button("Отменить точку") { recorder.undoLastWaypoint() }
+                        .disabled(recorder.waypoints.isEmpty)
+                    Spacer()
+                    Button("Очистить маршрут") { recorder.clearWaypoints() }
+                        .disabled(recorder.waypoints.isEmpty)
+                    Spacer()
+                    Button("Убрать план", role: .destructive) { removePlan() }
+                }
+                .font(.caption)
+                .buttonStyle(.borderless)
+                .disabled(recorder.isRecording)
             }
 
             HStack {
@@ -447,13 +660,26 @@ struct ContentView: View {
             return
         }
         planImage = image
+        recorder.hasPlan = true
+        recorder.clearWaypoints()
+        recorder.recordedTrack = []
         planError = nil
+        planTool = .start
+    }
+
+    private func removePlan() {
+        planImage = nil
+        selectedPhoto = nil
+        recorder.hasPlan = false
+        recorder.clearWaypoints()
+        recorder.recordedTrack = []
         planTool = .start
     }
 }
 
 private enum PlanTool: Hashable {
     case start
+    case waypoint
     case direction
 }
 
@@ -483,6 +709,43 @@ private struct ImportedPlanView: View {
                 .frame(width: imageWidth * scale, height: imageHeight * scale)
                 .overlay {
                     ZStack(alignment: .topLeading) {
+                        if !recorder.waypoints.isEmpty {
+                            Path { path in
+                                path.move(to: start)
+                                for wp in recorder.waypoints {
+                                    path.addLine(to: CGPoint(x: wp.x * scale, y: wp.y * scale))
+                                }
+                            }
+                            .stroke(Color.orange,
+                                    style: StrokeStyle(lineWidth: 2 / zoom,
+                                                       dash: [5 / zoom, 4 / zoom]))
+                        }
+
+                        if recorder.recordedTrack.count > 1 {
+                            Path { path in
+                                let first = recorder.recordedTrack[0]
+                                path.move(to: CGPoint(x: first.x * scale, y: first.y * scale))
+                                for pt in recorder.recordedTrack.dropFirst() {
+                                    path.addLine(to: CGPoint(x: pt.x * scale, y: pt.y * scale))
+                                }
+                            }
+                            .stroke(Color.purple.opacity(0.85), lineWidth: 2 / zoom)
+                        }
+
+                        ForEach(Array(recorder.waypoints.enumerated()), id: \.offset) { idx, wp in
+                            let pt = CGPoint(x: wp.x * scale, y: wp.y * scale)
+                            let isCurrent = recorder.isRecording && idx == recorder.activeWaypointIndex
+                            Circle()
+                                .fill(isCurrent ? Color.red : Color.orange)
+                                .frame(width: 16 / zoom, height: 16 / zoom)
+                                .overlay {
+                                    Text("\(idx + 1)")
+                                        .font(.system(size: 9 / zoom, weight: .bold))
+                                        .foregroundStyle(.white)
+                                }
+                                .position(pt)
+                        }
+
                         Path { path in
                             path.move(to: start)
                             path.addLine(to: tip)
@@ -534,7 +797,13 @@ private struct ImportedPlanView: View {
         case .start:
             recorder.startEstX = Double(x.rounded())
             recorder.startEstY = Double(y.rounded())
-            tool = .direction
+            recorder.syncRotationFromFirstWaypoint()
+            tool = .waypoint
+        case .waypoint:
+            recorder.waypoints.append(CGPoint(x: x.rounded(), y: y.rounded()))
+            if recorder.waypoints.count == 1 {
+                recorder.syncRotationFromFirstWaypoint()
+            }
         case .direction:
             let dx = Double(x) - recorder.startEstX
             let dy = Double(y) - recorder.startEstY
